@@ -1,0 +1,15 @@
+# Build output
+**/bin/
+**/obj/
+.vs/
+*.user
+
+# Local verification runs and exploratory probes
+runs/
+.probe/
+*.wav
+*.log
+
+# Python
+__pycache__/
+*.pyc
