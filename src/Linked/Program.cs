@@ -23,8 +23,8 @@ internal static class Program
         using var mutex = new Mutex(initiallyOwned: true, @"Local\Linked.SingleInstance", out bool createdNew);
         if (!createdNew)
         {
-            log.Warn("app-already-running", "Another Linked instance is already running");
-            MessageBox.Show("Linked 已经在运行。\n请在系统托盘中找到它。", "Linked", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            log.Warn("app-already-running", "Another PhoneAudio instance is already running");
+            MessageBox.Show("PhoneAudio 已经在运行。\n请在系统托盘中找到它。", "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -35,7 +35,7 @@ internal static class Program
         Application.ThreadException += (_, e) =>
         {
             log.Error("ui-exception", "Unhandled UI exception", new { error = e.Exception.ToString() });
-            try { MessageBox.Show("Linked 遇到未处理的错误：\n" + e.Exception.Message, "Linked", MessageBoxButtons.OK, MessageBoxIcon.Error); } catch { }
+            try { MessageBox.Show("PhoneAudio 遇到未处理的错误：\n" + e.Exception.Message, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Error); } catch { }
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
@@ -44,7 +44,7 @@ internal static class Program
 
         var settings = AppSettings.Load(AppPaths.SettingsFile);
         var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "?";
-        log.Info("app-start", "Linked started", new
+        log.Info("app-start", "PhoneAudio started", new
         {
             version,
             session = log.SessionId,
@@ -54,6 +54,7 @@ internal static class Program
             is64Bit = Environment.Is64BitProcess,
             autoReconnect = settings.AutoReconnect,
             autoConnectOnLaunch = settings.AutoConnectOnLaunch,
+            startWithWindows = StartupRegistration.IsEnabled(),
             selectedDeviceId = settings.SelectedDeviceId
         });
 
@@ -65,7 +66,7 @@ internal static class Program
         }
         finally
         {
-            log.Info("app-stop", "Linked exited", new { session = log.SessionId });
+            log.Info("app-stop", "PhoneAudio exited", new { session = log.SessionId });
         }
     }
 }

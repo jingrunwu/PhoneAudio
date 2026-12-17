@@ -1,24 +1,32 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Linked;
 
 public sealed class MainForm : Form
 {
-    private static readonly Color HeaderBack = Color.FromArgb(23, 32, 42);
-    private static readonly Color PageBack = Color.FromArgb(243, 245, 248);
-    private static readonly Color CardBack = Color.White;
-    private static readonly Color BorderColor = Color.FromArgb(225, 231, 239);
-    private static readonly Color TextDark = Color.FromArgb(15, 23, 42);
-    private static readonly Color TextMuted = Color.FromArgb(100, 116, 139);
-    private static readonly Color Accent = Color.FromArgb(13, 148, 136);
-    private static readonly Color AccentHover = Color.FromArgb(15, 118, 110);
-    private static readonly Color AccentDown = Color.FromArgb(17, 94, 89);
-    private static readonly Color Danger = Color.FromArgb(185, 28, 28);
-    private static readonly Color DangerHover = Color.FromArgb(153, 27, 27);
-    private static readonly Color WarningBack = Color.FromArgb(255, 247, 237);
-    private static readonly Color WarningFore = Color.FromArgb(154, 52, 18);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
+
+    private static readonly Color HeaderBack = UiTheme.HeaderBack;
+    private static readonly Color PageBack = UiTheme.PageBack;
+    private static readonly Color CardBack = UiTheme.CardBack;
+    private static readonly Color BorderColor = UiTheme.Border;
+    private static readonly Color TextDark = UiTheme.Text;
+    private static readonly Color TextMuted = UiTheme.Muted;
+    private static readonly Color Accent = UiTheme.Accent;
+    private static readonly Color AccentHover = UiTheme.AccentHover;
+    private static readonly Color AccentDown = UiTheme.AccentDown;
+    private static readonly Color Danger = UiTheme.Danger;
+    private static readonly Color DangerHover = UiTheme.DangerHover;
+    private static readonly Color DangerText = UiTheme.DangerText;
+    private static readonly Color WarningBack = UiTheme.WarningBack;
+    private static readonly Color WarningFore = UiTheme.WarningFore;
 
     private readonly AppLog _log;
     private readonly ReceiverEngine _engine;
@@ -44,6 +52,7 @@ public sealed class MainForm : Form
     private readonly TextBox _logBox = new();
     private readonly CheckBox _autoReconnectCheck = new();
     private readonly CheckBox _autoConnectCheck = new();
+    private readonly CheckBox _startWithWindowsCheck = new();
     private readonly Button _logsButton;
     private readonly Button _hideButton;
 
@@ -69,13 +78,14 @@ public sealed class MainForm : Form
         _engine = engine;
         _settings = settings;
 
-        Text = "Linked — iPhone 音频接收";
+        Text = "PhoneAudio — iPhone 音频接收";
         ClientSize = new Size(760, 660);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         MinimizeBox = true;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = PageBack;
+        ForeColor = TextDark;
         Font = new Font("Microsoft YaHei UI", 9F);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);
@@ -112,6 +122,33 @@ public sealed class MainForm : Form
         _initializing = false;
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try
+        {
+            int enabled = 1;
+            if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
+            {
+                DwmSetWindowAttribute(Handle, 19, ref enabled, sizeof(int));
+            }
+        }
+        catch
+        {
+            // Older Windows builds do not have the dark-title-bar attribute; the app content is still dark.
+        }
+
+        try
+        {
+            // Dark Explorer scrollbars for the log box on Windows 11; harmless if unsupported.
+            SetWindowTheme(_logBox.Handle, "DarkMode_Explorer", null);
+            SetWindowTheme(_deviceCombo.Handle, "DarkMode_Explorer", null);
+        }
+        catch
+        {
+        }
+    }
+
     // ------------------------------------------------------------------ UI construction
 
     private void BuildUi()
@@ -123,16 +160,16 @@ public sealed class MainForm : Form
             Dock = DockStyle.Top,
             Height = 72,
             BackColor = HeaderBack,
-            AccessibleName = "Linked 标题栏"
+            AccessibleName = "PhoneAudio 标题栏"
         };
         var title = new Label
         {
-            Text = "Linked",
+            Text = "PhoneAudio",
             AutoSize = false,
-            Location = new Point(24, 10),
-            Size = new Size(180, 38),
+            Location = new Point(24, 5),
+            Size = new Size(300, 42),
             Font = new Font("Segoe UI", 22F, FontStyle.Bold),
-            ForeColor = Color.White,
+            ForeColor = UiTheme.HeaderText,
             BackColor = Color.Transparent,
             TextAlign = ContentAlignment.MiddleLeft
         };
@@ -140,23 +177,23 @@ public sealed class MainForm : Form
         {
             Text = "只接收已绑定 iPhone 的 A2DP 媒体音频",
             AutoSize = false,
-            Location = new Point(27, 46),
+            Location = new Point(27, 49),
             Size = new Size(420, 20),
             Font = new Font("Microsoft YaHei UI", 9F),
-            ForeColor = Color.FromArgb(203, 213, 225),
+            ForeColor = UiTheme.HeaderMuted,
             BackColor = Color.Transparent
         };
         var routeTag = new Label
         {
             Text = "iPhone → Windows",
             AutoSize = false,
-            Location = new Point(540, 25),
-            Size = new Size(190, 24),
+            Dock = DockStyle.Right,
+            Width = 220,
+            Padding = new Padding(0, 0, 24, 0),
             Font = new Font("Segoe UI", 10F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(148, 163, 184),
+            ForeColor = UiTheme.HeaderMuted,
             BackColor = Color.Transparent,
-            TextAlign = ContentAlignment.MiddleRight,
-            Anchor = AnchorStyles.Top | AnchorStyles.Right
+            TextAlign = ContentAlignment.MiddleRight
         };
         header.Controls.Add(title);
         header.Controls.Add(subtitle);
@@ -179,6 +216,24 @@ public sealed class MainForm : Form
         _deviceCombo.Font = new Font("Microsoft YaHei UI", 9.5F);
         _deviceCombo.IntegralHeight = false;
         _deviceCombo.DropDownHeight = 240;
+        _deviceCombo.BackColor = UiTheme.ButtonBack;
+        _deviceCombo.ForeColor = UiTheme.Text;
+        _deviceCombo.FlatStyle = FlatStyle.Flat;
+        _deviceCombo.DrawMode = DrawMode.OwnerDrawFixed;
+        _deviceCombo.ItemHeight = 22;
+        _deviceCombo.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            var back = selected ? UiTheme.Selection : UiTheme.CardAlt;
+            using (var brush = new SolidBrush(back))
+            {
+                e.Graphics.FillRectangle(brush, e.Bounds);
+            }
+            var text = _deviceCombo.GetItemText(_deviceCombo.Items[e.Index]);
+            TextRenderer.DrawText(e.Graphics, text, _deviceCombo.Font, e.Bounds, UiTheme.Text, back,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        };
         _deviceCombo.SelectedIndexChanged += OnDeviceSelectionChanged;
 
         _refreshButton.Name = "refreshButton";
@@ -192,7 +247,6 @@ public sealed class MainForm : Form
         };
 
         _startButton.Name = "startButton";
-        _startButton.AccessibleName = "启用并接收";
         _startButton.Location = new Point(566, 88);
         _startButton.Size = new Size(170, 30);
         _startButton.Click += (_, _) => OnStartButtonClick();
@@ -231,31 +285,36 @@ public sealed class MainForm : Form
             int y = 36 + i * 23;
             var caption = new Label
             {
+                Name = "captionLabel" + i,
                 Text = captions[i],
-                AutoSize = false,
+                AutoSize = true,
                 Location = new Point(16, y),
-                Size = new Size(164, 20),
                 ForeColor = TextMuted,
-                TextAlign = ContentAlignment.MiddleLeft
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false
             };
             var value = values[i];
             value.Name = i == 4 ? "outputValue" : "statusValue" + i;
-            value.AccessibleName = captions[i];
+            // No fixed AccessibleName here: a Label's UI Automation name then follows
+            // its current Text, so assistive technology reads the live value instead
+            // of the caption that happened to be set when the control was created.
             value.Text = "—";
             value.AutoSize = false;
             value.AutoEllipsis = true;
-            value.Location = new Point(184, y);
-            value.Size = new Size(512, 20);
+            value.Location = new Point(252, y);
+            value.Size = new Size(444, 20);
+            value.UseMnemonic = false;
             value.ForeColor = TextDark;
             value.TextAlign = ContentAlignment.MiddleLeft;
             if (i == 4)
             {
+                _outputCaption.Name = "outputCaption";
                 _outputCaption.Text = captions[i];
-                _outputCaption.AutoSize = false;
+                _outputCaption.AutoSize = true;
                 _outputCaption.Location = new Point(16, y);
-                _outputCaption.Size = new Size(164, 20);
                 _outputCaption.ForeColor = TextMuted;
                 _outputCaption.TextAlign = ContentAlignment.MiddleLeft;
+                _outputCaption.UseMnemonic = false;
                 statusCard.Controls.Add(_outputCaption);
             }
             else
@@ -266,12 +325,11 @@ public sealed class MainForm : Form
         }
 
         _errorLabel.Name = "errorLabel";
-        _errorLabel.AccessibleName = "错误信息";
         _errorLabel.AutoSize = false;
         _errorLabel.AutoEllipsis = true;
         _errorLabel.Location = new Point(28, 320);
         _errorLabel.Size = new Size(704, 34);
-        _errorLabel.ForeColor = Danger;
+        _errorLabel.ForeColor = DangerText;
         _errorLabel.Visible = false;
 
         _warningPanel.Name = "warningPanel";
@@ -280,7 +338,6 @@ public sealed class MainForm : Form
         _warningPanel.BackColor = WarningBack;
         _warningPanel.Visible = false;
         _warningLabel.Name = "warningLabel";
-        _warningLabel.AccessibleName = "输出端点提示";
         _warningLabel.AutoSize = false;
         _warningLabel.AutoEllipsis = true;
         _warningLabel.Location = new Point(12, 8);
@@ -305,14 +362,14 @@ public sealed class MainForm : Form
             Text = "手机音频信号",
             AutoSize = false,
             Location = new Point(16, 12),
-            Size = new Size(100, 20),
+            Size = new Size(132, 20),
             ForeColor = TextMuted,
             TextAlign = ContentAlignment.MiddleLeft
         };
         _levelMeter.Name = "levelMeter";
         _levelMeter.AccessibleName = "手机音频电平";
-        _levelMeter.Location = new Point(124, 17);
-        _levelMeter.Size = new Size(360, 12);
+        _levelMeter.Location = new Point(152, 17);
+        _levelMeter.Size = new Size(332, 12);
         _levelText.AutoSize = false;
         _levelText.Location = new Point(496, 10);
         _levelText.Size = new Size(200, 22);
@@ -359,8 +416,8 @@ public sealed class MainForm : Form
         _logBox.WordWrap = true;
         _logBox.ScrollBars = ScrollBars.Vertical;
         _logBox.BorderStyle = BorderStyle.FixedSingle;
-        _logBox.BackColor = Color.FromArgb(249, 250, 252);
-        _logBox.ForeColor = TextDark;
+        _logBox.BackColor = UiTheme.LogBack;
+        _logBox.ForeColor = UiTheme.LogText;
         _logBox.Font = new Font("Consolas", 8.25F);
         _logBox.TabStop = false;
 
@@ -368,6 +425,7 @@ public sealed class MainForm : Form
         _autoReconnectCheck.AccessibleName = "断线后自动重连";
         _autoReconnectCheck.Text = "断线后自动重连";
         _autoReconnectCheck.AutoSize = true;
+        _autoReconnectCheck.ForeColor = TextDark;
         _autoReconnectCheck.Location = new Point(24, 615);
         _autoReconnectCheck.Checked = _settings.AutoReconnect;
         _autoReconnectCheck.CheckedChanged += (_, _) =>
@@ -383,6 +441,7 @@ public sealed class MainForm : Form
         _autoConnectCheck.AccessibleName = "启动时自动连接";
         _autoConnectCheck.Text = "启动时自动连接";
         _autoConnectCheck.AutoSize = true;
+        _autoConnectCheck.ForeColor = TextDark;
         _autoConnectCheck.Location = new Point(166, 615);
         _autoConnectCheck.Checked = _settings.AutoConnectOnLaunch;
         _autoConnectCheck.CheckedChanged += (_, _) =>
@@ -391,6 +450,29 @@ public sealed class MainForm : Form
             _settings.AutoConnectOnLaunch = _autoConnectCheck.Checked;
             SaveSettings();
             _log.Info("ui-auto-connect", "Auto connect on launch preference changed", new { enabled = _settings.AutoConnectOnLaunch });
+        };
+
+        _startWithWindowsCheck.Name = "startWithWindowsCheck";
+        _startWithWindowsCheck.AccessibleName = "开机自启";
+        _startWithWindowsCheck.Text = "开机自启";
+        _startWithWindowsCheck.AutoSize = true;
+        _startWithWindowsCheck.ForeColor = TextDark;
+        _startWithWindowsCheck.Location = new Point(302, 615);
+        _startWithWindowsCheck.Checked = StartupRegistration.IsEnabled();
+        _startWithWindowsCheck.CheckedChanged += (_, _) =>
+        {
+            if (_initializing) return;
+            bool enabled = _startWithWindowsCheck.Checked;
+            if (!StartupRegistration.TrySet(enabled, out var error))
+            {
+                _log.Error("ui-startup", "Could not update Windows startup entry", new { enabled, error });
+                MessageBox.Show(this, "设置开机自启失败：\n" + error, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _initializing = true;
+                _startWithWindowsCheck.Checked = StartupRegistration.IsEnabled();
+                _initializing = false;
+                return;
+            }
+            _log.Info("ui-startup", "Windows startup preference changed", new { enabled, exe = Application.ExecutablePath });
         };
 
         _logsButton.Name = "logsButton";
@@ -419,6 +501,7 @@ public sealed class MainForm : Form
         Controls.Add(_logBox);
         Controls.Add(_autoReconnectCheck);
         Controls.Add(_autoConnectCheck);
+        Controls.Add(_startWithWindowsCheck);
         Controls.Add(_logsButton);
         Controls.Add(_hideButton);
 
@@ -428,12 +511,17 @@ public sealed class MainForm : Form
 
     private void BuildTray()
     {
-        _trayMenu = new ContextMenuStrip();
-        var showItem = new ToolStripMenuItem("显示主窗口");
+        _trayMenu = new ContextMenuStrip
+        {
+            BackColor = UiTheme.CardBack,
+            ForeColor = TextDark,
+            Renderer = new ToolStripProfessionalRenderer(new DarkColorTable())
+        };
+        var showItem = new ToolStripMenuItem("显示主窗口") { ForeColor = TextDark };
         showItem.Click += (_, _) => ShowFromTray();
-        _trayToggleItem = new ToolStripMenuItem("启用并接收");
+        _trayToggleItem = new ToolStripMenuItem("启用并接收") { ForeColor = TextDark };
         _trayToggleItem.Click += (_, _) => OnTrayToggle();
-        var exitItem = new ToolStripMenuItem("退出");
+        var exitItem = new ToolStripMenuItem("退出") { ForeColor = TextDark };
         exitItem.Click += (_, _) => ExitApplication();
         _trayMenu.Items.Add(showItem);
         _trayMenu.Items.Add(_trayToggleItem);
@@ -443,7 +531,7 @@ public sealed class MainForm : Form
         _trayIcon = new NotifyIcon
         {
             Icon = SystemIcons.Application,
-            Text = "Linked — 未启用",
+            Text = "PhoneAudio — 未启用",
             ContextMenuStrip = _trayMenu,
             Visible = true
         };
@@ -465,18 +553,18 @@ public sealed class MainForm : Form
         if (primary)
         {
             b.BackColor = Accent;
-            b.ForeColor = Color.White;
+            b.ForeColor = UiTheme.OnAccent;
             b.FlatAppearance.BorderColor = Accent;
             b.FlatAppearance.MouseOverBackColor = AccentHover;
             b.FlatAppearance.MouseDownBackColor = AccentDown;
         }
         else
         {
-            b.BackColor = Color.White;
+            b.BackColor = UiTheme.ButtonBack;
             b.ForeColor = TextDark;
-            b.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
-            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(241, 245, 249);
-            b.FlatAppearance.MouseDownBackColor = Color.FromArgb(226, 232, 240);
+            b.FlatAppearance.BorderColor = UiTheme.ButtonBorder;
+            b.FlatAppearance.MouseOverBackColor = UiTheme.ButtonHover;
+            b.FlatAppearance.MouseDownBackColor = UiTheme.ButtonDown;
         }
         return b;
     }
@@ -680,19 +768,22 @@ public sealed class MainForm : Form
         // Start/stop button: one clear primary action.
         if (snap.StopRequested)
         {
-            SetButtonColors(_startButton, Color.FromArgb(148, 163, 184), Color.FromArgb(148, 163, 184), Color.FromArgb(148, 163, 184));
+            SetButtonColors(_startButton, UiTheme.DisabledBack, UiTheme.DisabledBack, UiTheme.DisabledBack);
+            _startButton.ForeColor = TextDark;
             _startButton.Text = "正在停止…";
             _startButton.Enabled = false;
         }
         else if (enabled)
         {
-            SetButtonColors(_startButton, Danger, DangerHover, Color.FromArgb(127, 29, 29));
+            SetButtonColors(_startButton, Danger, DangerHover, UiTheme.DangerDown);
+            _startButton.ForeColor = Color.White;
             _startButton.Text = "停止接收";
             _startButton.Enabled = true;
         }
         else
         {
             SetButtonColors(_startButton, Accent, AccentHover, AccentDown);
+            _startButton.ForeColor = UiTheme.OnAccent;
             _startButton.Text = "启用并接收";
             _startButton.Enabled = !_loadingDevices && selected != null;
         }
@@ -793,8 +884,8 @@ public sealed class MainForm : Form
 
         // Tray state.
         string trayText = snap.Enabled
-            ? snap.Streaming ? "Linked — 正在接收手机音频" : "Linked — 已启用，等待播放"
-            : "Linked — 未启用";
+            ? snap.Streaming ? "PhoneAudio — 正在接收手机音频" : "PhoneAudio — 已启用，等待播放"
+            : "PhoneAudio — 未启用";
         try { _trayIcon.Text = trayText; } catch { }
         _trayToggleItem.Text = snap.Enabled ? "停止接收" : "启用并接收";
         _trayToggleItem.Enabled = snap.Enabled || (selected != null && !snap.StopRequested);
@@ -855,7 +946,7 @@ public sealed class MainForm : Form
         if (!_trayHintShown)
         {
             _trayHintShown = true;
-            try { _trayIcon.ShowBalloonTip(2500, "Linked 仍在后台运行", "接收会继续进行。双击托盘图标可重新打开窗口，右键可选择退出。", ToolTipIcon.Info); } catch { }
+            try { _trayIcon.ShowBalloonTip(2500, "PhoneAudio 仍在后台运行", "接收会继续进行。双击托盘图标可重新打开窗口，右键可选择退出。", ToolTipIcon.Info); } catch { }
         }
         ShowInTaskbar = false;
         Hide();
@@ -901,7 +992,7 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             _log.Error("ui-open-logs-failed", "Could not open log directory", new { error = ex.Message });
-            MessageBox.Show(this, "无法打开日志目录：\n" + AppPaths.LogDir + "\n\n" + ex.Message, "Linked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "无法打开日志目录：\n" + AppPaths.LogDir + "\n\n" + ex.Message, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -915,7 +1006,7 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             _log.Error("ui-open-sound-settings-failed", "Could not open Windows sound settings", new { error = ex.Message });
-            MessageBox.Show(this, "无法打开 Windows 声音设置：\n" + ex.Message, "Linked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "无法打开 Windows 声音设置：\n" + ex.Message, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -934,7 +1025,7 @@ internal sealed class CardPanel : Panel
 {
     public CardPanel()
     {
-        BackColor = Color.White;
+        BackColor = UiTheme.CardBack;
         DoubleBuffered = true;
         ResizeRedraw = true;
     }
@@ -942,7 +1033,7 @@ internal sealed class CardPanel : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        using var pen = new Pen(Color.FromArgb(225, 231, 239), 1);
+        using var pen = new Pen(UiTheme.Border, 1);
         e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
     }
 }
@@ -950,8 +1041,8 @@ internal sealed class CardPanel : Panel
 internal sealed class LevelMeter : Control
 {
     private float _value;
-    private static readonly Color Accent = Color.FromArgb(13, 148, 136);
-    private static readonly Color Track = Color.FromArgb(226, 232, 240);
+    private static readonly Color Accent = UiTheme.Accent;
+    private static readonly Color Track = UiTheme.Track;
 
     public float Value
     {
@@ -970,7 +1061,7 @@ internal sealed class LevelMeter : Control
     public LevelMeter()
     {
         DoubleBuffered = true;
-        BackColor = Color.White;
+        BackColor = UiTheme.CardBack;
         Height = 12;
     }
 

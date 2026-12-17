@@ -47,6 +47,11 @@ public sealed class BridgeSession : IDisposable
     private int _disposeOnce;
     private long _lastOutputFailureLogTicks;
     private int _outputAttachFailures;
+    private long _lastOutputInfoRefreshTicks;
+    private long _lastDataCallbackTicks;
+    private long _captureGapCount;
+    private long _maxCaptureGapMs;
+    private const double OutputInfoRefreshSeconds = 2.0;
 
     public BridgeSession(string captureId, AppLog log)
     {
@@ -116,6 +121,8 @@ public sealed class BridgeSession : IDisposable
 
     public long BytesReceived => Interlocked.Read(ref _bytes);
     public long DataCallbacks => Interlocked.Read(ref _dataCallbacks);
+    public long CaptureGapCount => Interlocked.Read(ref _captureGapCount);
+    public long MaxCaptureGapMs => Interlocked.Read(ref _maxCaptureGapMs);
     public float BufferMs => Volatile.Read(ref _bufferMs);
     public float CurrentPeak => DecayedPeak();
 
@@ -152,8 +159,17 @@ public sealed class BridgeSession : IDisposable
             }
             else
             {
-                try { _outputInfo = AudioEndpointInfo.Read(_outputDevice, "媒体默认（Multimedia）"); }
-                catch { }
+                // Reading the endpoint's property store is expensive. Keep the output snapshot
+                // reasonably fresh without hammering COM every 200 ms.
+                long nowTicks = Stopwatch.GetTimestamp();
+                long lastRefresh = Volatile.Read(ref _lastOutputInfoRefreshTicks);
+                if (lastRefresh == 0 ||
+                    (nowTicks - lastRefresh) / (double)Stopwatch.Frequency >= OutputInfoRefreshSeconds)
+                {
+                    try { _outputInfo = AudioEndpointInfo.Read(_outputDevice, "媒体默认（Multimedia）"); }
+                    catch { }
+                    Volatile.Write(ref _lastOutputInfoRefreshTicks, nowTicks);
+                }
             }
         }
         catch (Exception ex)
@@ -196,6 +212,7 @@ public sealed class BridgeSession : IDisposable
             _outputFailureReason = null;
             _outputAttachFailures = 0;
             _outputInfo = AudioEndpointInfo.Read(newDevice, "媒体默认（Multimedia）");
+            Volatile.Write(ref _lastOutputInfoRefreshTicks, Stopwatch.GetTimestamp());
 
             if (!initial)
             {
@@ -279,6 +296,31 @@ public sealed class BridgeSession : IDisposable
 
         float peak = PeakOf(e.Buffer, e.BytesRecorded, _captureFormat);
         long now = Stopwatch.GetTimestamp();
+
+        long previousDataTicks = Interlocked.Exchange(ref _lastDataCallbackTicks, now);
+        if (previousDataTicks != 0)
+        {
+            double gapMs = (now - previousDataTicks) * 1000.0 / Stopwatch.Frequency;
+            if (gapMs >= 250.0)
+            {
+                Interlocked.Increment(ref _captureGapCount);
+                long rounded = (long)Math.Round(gapMs);
+                long currentMax = Interlocked.Read(ref _maxCaptureGapMs);
+                while (rounded > currentMax)
+                {
+                    long seen = Interlocked.CompareExchange(ref _maxCaptureGapMs, rounded, currentMax);
+                    if (seen == currentMax) break;
+                    currentMax = seen;
+                }
+                _log.Info("capture-gap", "A gap was observed before the next capture buffer arrived", new
+                {
+                    gapMs = rounded,
+                    bufferedMs = (float)_buffer.BufferedDuration.TotalMilliseconds,
+                    capture = _captureName
+                });
+            }
+        }
+
         if (peak > AudibleThreshold)
         {
             _currentPeak = peak;
@@ -345,7 +387,9 @@ public sealed class BridgeSession : IDisposable
         {
             captureId = _captureId,
             bytes = BytesReceived,
-            dataCallbacks = DataCallbacks
+            dataCallbacks = DataCallbacks,
+            captureGapCount = CaptureGapCount,
+            maxCaptureGapMs = MaxCaptureGapMs
         });
     }
 }

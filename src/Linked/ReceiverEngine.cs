@@ -251,7 +251,7 @@ public sealed class ReceiverEngine : IDisposable
                             everOpened = true;
                             attemptedOpen = false;
                             StartSupervisor(device, ct);
-                            await Task.Delay(250, ct);
+                            await Task.Delay(500, ct);
                             continue;
                         }
 
@@ -552,7 +552,7 @@ public sealed class ReceiverEngine : IDisposable
                         }
                     }
 
-                    await Task.Delay(200, ct);
+                    await Task.Delay(400, ct);
                     continue;
                 }
 
@@ -707,7 +707,7 @@ public sealed class ReceiverEngine : IDisposable
                 }
             }
 
-            try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { break; }
+            try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { break; }
         }
     }
 
