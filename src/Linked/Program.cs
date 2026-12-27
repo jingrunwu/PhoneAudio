@@ -54,11 +54,13 @@ internal static class Program
             is64Bit = Environment.Is64BitProcess,
             autoReconnect = settings.AutoReconnect,
             autoConnectOnLaunch = settings.AutoConnectOnLaunch,
+            bufferMs = settings.BufferMs,
+            audioQuality = settings.AudioQuality,
             startWithWindows = StartupRegistration.IsEnabled(),
             selectedDeviceId = settings.SelectedDeviceId
         });
 
-        using var engine = new ReceiverEngine(log, settings.AutoReconnect);
+        using var engine = new ReceiverEngine(log, settings.AutoReconnect, settings.BufferMs);
         using var form = new MainForm(log, engine, settings);
         try
         {

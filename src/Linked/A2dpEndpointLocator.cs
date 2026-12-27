@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using NAudio.CoreAudioApi;
 
 namespace Linked;
@@ -13,7 +14,10 @@ public sealed record A2dpCaptureEndpoint(
 /// Locates the hidden Windows capture endpoint that carries an A2DP source's audio.
 /// Windows does not return that endpoint from normal capture endpoint enumeration.
 /// The endpoint is found through the loopback session marker (%b{GUID}) on an active
-/// render endpoint, then verified by its device-topology identity.
+/// render endpoint when one exists, then verified by its device-topology identity.
+/// Windows' "Listen to this device" marker is not always present (and causes echo
+/// when enabled), so active capture endpoints are also matched through the MMDevices
+/// registry and the same topology check.
 /// </summary>
 public static class A2dpEndpointLocator
 {
@@ -91,7 +95,18 @@ public static class A2dpEndpointLocator
                     render?.Dispose();
                 }
             }
-            diagnostic = $"sessions={sessionCount}, markers={markerCount}, no matching capture endpoint";
+            // The loopback marker is created by Windows' "Listen to this device"
+            // path. That path must stay disabled or the same audio is played twice.
+            // With Listen off, no marker exists even while the iPhone is streaming,
+            // so fall back to the capture endpoints registered for this A2DP device.
+            var fallback = TryFindFromRegistry(enumerator, a2dpDeviceId, out var fallbackDiagnostic);
+            if (fallback != null)
+            {
+                diagnostic = $"sessions={sessionCount}, markers={markerCount}, {fallbackDiagnostic}";
+                return fallback;
+            }
+
+            diagnostic = $"sessions={sessionCount}, markers={markerCount}, no matching capture endpoint; {fallbackDiagnostic}";
             return null;
         }
         catch (Exception ex)
@@ -99,5 +114,75 @@ public static class A2dpEndpointLocator
             diagnostic = $"error={ex.GetType().Name}: {ex.Message}";
             return null;
         }
+    }
+
+    private static A2dpCaptureEndpoint TryFindFromRegistry(
+        MMDeviceEnumerator enumerator,
+        string a2dpDeviceId,
+        out string diagnostic)
+    {
+        diagnostic = "registry: no matching capture endpoint";
+        try
+        {
+            using var root = Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture");
+            if (root == null)
+            {
+                diagnostic = "registry: MMDevices capture key missing";
+                return null;
+            }
+
+            foreach (var subKeyName in root.GetSubKeyNames())
+            {
+                if (!Guid.TryParse(subKeyName, out var guid) || guid == Guid.Empty)
+                {
+                    continue;
+                }
+
+                var captureId = $"{{0.0.1.00000000}}.{{{guid:D}}}";
+                MMDevice capture = null;
+                try
+                {
+                    capture = enumerator.GetDevice(captureId);
+                    if (capture == null || capture.State != DeviceState.Active)
+                    {
+                        continue;
+                    }
+
+                    string connectedId;
+                    try
+                    {
+                        connectedId = capture.DeviceTopology.GetConnector(0).ConnectedToDeviceId;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (string.IsNullOrEmpty(connectedId) ||
+                        !connectedId.EndsWith(a2dpDeviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    diagnostic = $"registryCapture={capture.FriendlyName}";
+                    return new A2dpCaptureEndpoint(captureId, capture.FriendlyName, "(registry)", "");
+                }
+                catch
+                {
+                    // An endpoint can disappear while enumerating; keep looking.
+                }
+                finally
+                {
+                    capture?.Dispose();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            diagnostic = $"registry error={ex.GetType().Name}: {ex.Message}";
+        }
+
+        return null;
     }
 }

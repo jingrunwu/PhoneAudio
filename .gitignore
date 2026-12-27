@@ -17,3 +17,13 @@ tests/tmp/
 # Python
 __pycache__/
 *.pyc
+
+# Local backups and shortcuts (not source)
+*.bak*
+*-backup*
+**/Web-backup*/
+*.lnk
+src/Linked/Assets/*-clean.ico
+src/Linked/Assets/*-old-*.ico
+docs/evidence/*backup*/
+docs/evidence/icon-c01-integration-20261219-224208/

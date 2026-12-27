@@ -20,7 +20,7 @@ public sealed record PhoneDevice(
 /// </summary>
 public static class DeviceCatalog
 {
-    // Example instance part: ...#7&6aef7ed&0&<iphone-address>_C00000000#{...}\SNK
+    // Example instance part: ...#7&6aef7ed&0&64BD6DBDABF6_C00000000#{...}\SNK
     private static readonly Regex MacInInterfaceId = new(@"[&_]([0-9A-Fa-f]{12})_C00000000", RegexOptions.Compiled);
 
     public static async Task<List<PhoneDevice>> FindBondedIphonesAsync(AppLog log)
@@ -56,16 +56,22 @@ public static class DeviceCatalog
             {
                 a2dpCount++;
                 var endpointName = info.Name ?? string.Empty;
-                if (!endpointName.Contains("iPhone", StringComparison.OrdinalIgnoreCase))
-                {
-                    nonIphoneCount++;
-                    continue;
-                }
-
                 var match = MacInInterfaceId.Match(info.Id ?? string.Empty);
                 if (!match.Success || !pairedByMac.TryGetValue(match.Groups[1].Value, out var paired))
                 {
-                    unpairedCount++;
+                    // Not bonded (or unparseable): only count as non-iPhone when
+                    // neither the endpoint nor a bonded name says iPhone.
+                    if (endpointName.Contains("iPhone", StringComparison.OrdinalIgnoreCase)) unpairedCount++;
+                    else nonIphoneCount++;
+                    continue;
+                }
+
+                // The A2DP endpoint name is not stable across disconnects; the
+                // bonded Bluetooth name for the same MAC is authoritative.
+                if (!endpointName.Contains("iPhone", StringComparison.OrdinalIgnoreCase)
+                    && !(paired.Name ?? string.Empty).Contains("iPhone", StringComparison.OrdinalIgnoreCase))
+                {
+                    nonIphoneCount++;
                     continue;
                 }
 

@@ -5,9 +5,9 @@
 ## 测试环境
 
 - iPhone 17，iOS 27.3，作为 A2DP Source。
-- Windows 11 家庭版中文 build 26300 x64，18 个逻辑核；Intel 无线蓝牙（适配器地址 `<adapter-address>`）；电脑蓝牙广播名 `My-PC`。
+- Windows 11 家庭版中文 build 26300 x64，18 个逻辑核；Intel 无线蓝牙（适配器地址 `4CA954C2E2C2`）；电脑蓝牙广播名 `YELLOW`。
 - 默认媒体输出：`耳机 (Realtek(R) Audio)`，ID `{0.0.0.00000000}.{c4f53b95-e3f7-4431-a839-72fd1a91ca96}`；另一个活动渲染端点是静音的音箱 `扬声器 (Realtek(R) Audio)`。
-- iPhone 已绑定蓝牙地址 `<iphone-address>`，A2DP Sink 接口 ID 包含 `BTHENUM\...&<iphone-address>_C00000000#...`，蓝牙 VID `0x004C` / PID `0x792E`。
+- iPhone 已绑定蓝牙地址 `64BD6DBDABF6`，A2DP Sink 接口 ID 包含 `BTHENUM\...&64BD6DBDABF6_C00000000#...`，蓝牙 VID `0x004C` / PID `0x792E`。
 - 隐藏 A2DP 采集端点：`\\?\...` 不公开枚举；通过 loopback 会话反查得到 ID `{0.0.1.00000000}.{126E2911-8FA0-4552-B843-04ED2B8913F6}`，名称为 `麦克风 (iPhone A2DP SNK)`。
 - 2026-12-17 22:30 至 2026-12-18 01:05（Asia/Shanghai）期间在本机完成下述实验；后续的界面、启动项与最终构建验证在 2026-12-18 01:15 前完成。
 
@@ -27,11 +27,11 @@ Windows `AudioPlaybackConnection.GetDeviceSelector()` 仅枚举到一个匹配 A
 
 ### 听到提示音、却听不到手机媒体声
 
-- 用户多次确认 iPhone 正在播放音乐、音量最大；iPhone 控制中心里电脑名为 `My-PC`，并选择了它。
+- 用户多次确认 iPhone 正在播放音乐、音量最大；iPhone 控制中心里电脑名为 `YELLOW`，并选择了它。
 - 耳机端点回环在每次手机动作后出现约 0.65 秒的提示音（主频约 6075 Hz / 2533 Hz，峰值约 −6 dBFS），随后是精确数字静音约 31 秒，然后流停止。
 - 同一时段，扬声器端点也录不到；两个端点都没有手机媒体音频。
 - PC 自己播放的 880 Hz 测试音可以在静音的音箱端点回环里录到，排除了“静音端点无法回环”的采集盲区。
-- 本机没有 AirPlay/第三方接收端；`My-PC` 不是其他接收软件。iPhone 控制中心的名称问题经排查后由用户确认是 My-PC。
+- 本机没有 AirPlay/第三方接收端；`YELLOW` 不是其他接收软件。iPhone 控制中心的名称问题经排查后由用户确认是 YELLOW。
 
 Windows 音频引擎的实际渲染端点始终只有 Realtek 音箱/耳机；`麦克风 (iPhone A2DP SNK)` 是隐藏的 **采集** 端点，不是新的播放端点。媒体音频确实到达了该隐藏采集端点，只是没有被渲染到默认输出。
 
@@ -165,9 +165,20 @@ Windows 音频引擎的实际渲染端点始终只有 Realtek 音箱/耳机；`�
 - 用已知立体声曲目确认声道；当前测试只能说明链路保留双声道，未对实际音乐做 L/R 对照。
 - 实际 Windows 注销/重新登录后的开机自启（当前只验证了注册表值与开关）。
 - 没有运行 AudioPlaybackConnector 便携版作为基线（仅下载了压缩包，未执行）。
+- AMS BLE 中央直连后门（§8）：待配对放歌真机运行 `tools\AmsSpike` 确认；播放信息真数据、切歌、封面来源均未验证。
 - 另一名不看代码的人按最终 README 从零复现。
 
-## 8. 证据位置
+## 8. AMS / 播放信息与切歌探针（2026-12-26 深夜至 12-27 凌晨）
+
+目标：在主窗口显示 iPhone 正在播放的歌名/艺人/进度，并提供上一首/下一首。前端预留已完成（接收页封面占位 + 暂无播放信息 + 空进度条；`view.nowPlaying{title,artist,album,artworkDataUri,elapsedSeconds,durationSeconds,canPrevious,canNext}`，`canPrevious`/`canNext` 为真才启用切歌并 post `previousTrack`/`nextTrack`），本节只记后端路线结论；真数据与切歌均未在本机验证。
+
+- **正规 AMS 路线不通**：Apple Media Service 的正规流程要求配件以 BLE 外设身份广播 Service Solicitation（AD type `0x15`），让 iPhone 主动连接并暴露 AMS。Windows `BluetoothLEAdvertisementPublisher` 将 `0x15` 列为系统保留、禁止发布；`GattServiceProvider` 也只广播服务 UUID 列表而非征集。故在 Windows 本机无法走正规征集流程。
+- **AVRCP 不通**：A2DP Sink 连接不自动建立 AVRCP Controller，Windows 媒体键只控制本机应用，拿不到 iPhone 播放信息、也发不了切歌命令。
+- **后门可能通（外部声称，本机未验证）**：公开库 `Fred913.IosMediaSession` 声称以 BLE 中央身份直连已配对 iPhone 即可读 AMS，并称已真机验证。若本机成立：可拿歌名/艺人/专辑/时长/进度/播放状态；切歌为 AMS Remote Command，上一首 `4`、下一首 `3`。封面图 AMS 与 ANCS 都不提供，如需封面只能联网查图（可选，未实现，也不应在无真数据时造假填充）。
+- **探针**：`tools\AmsSpike` 已补强三条只读路径——经典蓝牙枚举、BLE 已配对设备直查、BLE 广播扫描 8 秒——查 AMS 服务。**真机停点：手机与电脑配对并正在放歌后运行 `dotnet run --project tools\AmsSpike`；输出出现 `AMS FOUND` 才接后端（宿主供 `nowPlaying` + 处理 `previousTrack`/`nextTrack`），未出现则维持预留空态，不硬加。**
+- 与旧边界的关系：README 旧文“不控制 iPhone 的播放”已改为“目前还不能、前端预留、后端待 AMS 真机验证”，避免与切歌需求冲突；A2DP 音频链路本身不变。
+
+## 9. 证据位置
 
 以下原始录音/日志在运行机 `runs\` 中（不提交到 git，体积较大的 WAV 尤其不提交）；选入仓库的摘要、分析、截图、备份与日志切片在 [docs/evidence](evidence/)：
 
@@ -180,11 +191,54 @@ Windows 音频引擎的实际渲染端点始终只有 Realtek 音箱/耳机；`�
 - `runs\trace-1.nettrace`、`runs\trace-1.speedscope.json`、`runs\stack-1.txt`（CPU trace 与线程栈）。
 - `docs\evidence\session-58010145-linked-20261218.jsonl`（优化版 00:23–00:47 会话，包含约 17 分钟推流、用户停止与隐藏命令）。
 - `docs\evidence\session-6534b20c-working.jsonl`、`session-7f26c16b-optimized.jsonl`（早期工作会话、自动重连会话片段）。
-- `docs\evidence\final-build-20261218-01\`（最终 PhoneAudio 构建的接收器打开、启动项 Off/On、注册表与清理；`00-context.txt` 含 exe hash，`20-final-ui.png` 为最终界面）。
+- `docs\evidence\final-build-20261218-01\`（最终 PhoneAudio 构建的接收器打开、启动项 Off/On、注册表与清理；`00-context.txt` 含 exe hash。旧 WinForms 界面截图及部分 UIA 证据已随界面迁移删除，历史见 git）。
 - `docs\evidence\verify-phoneaudio-selfproof-20261218-04\`（验证技能最终自证：launch→doctor→drive device-discovery→evidence→cleanup，清理后 15 个文件仍在）。
 - `docs\evidence\verify-phoneaudio-receiver-20261218-01\`、`verify-phoneaudio-selfproof-20261218-03\`（接收器状态与较早的界面自证）。
 - `docs\evidence\startup-20261218-01\`、`startup-backup-20261218-010217\`（开机自启往返、HKCU Run 原始导出与 `rollback-startup.ps1`）。
-- `docs\evidence\ui-accessibility-phoneaudio.txt` 及 `ui-accessibility-failing-before.txt` / `ui-accessibility-passing-after.txt` / `ui-accessibility-repeat-1..3.txt`。
-- `runs\screens\` 下的早期 UI 状态、深色滚动条对比等临时截图；`docs\evidence\final-build-20261218-01\` 与自证目录内为归档截图。
+- `docs\evidence\acceptance-logwindow-failing-before.txt`、`acceptance-logwindow-passing-after.txt`（验收助手日志窗口修复前失败、修复后通过）。
+- `runs\screens\` 下的早期 UI 状态、深色滚动条对比等临时截图；`docs\evidence\verify-phoneaudio-selfproof-20261218-04\` 等自证目录内仍有归档截图；旧 `final-build-20261218-01` 的界面截图及 UIA 记录已随界面迁移删除，历史见 git。
 - `%LOCALAPPDATA%\Linked\logs\linked-20261217.jsonl`、`linked-20261218.jsonl`（完整应用日志；隔离数据目录的日志在各自 `data\logs` 中）。
 - 复现命令见 [ACCEPTANCE.md](ACCEPTANCE.md)、[README.md](../README.md) 与 [tools/README.md](../tools/README.md)。
+
+## 10. 2026-12-27 中午同步：AMS 真接、双声、延迟/缓冲、封面与 seek（supersede §7/§8 的未验证项）
+
+§8 的“后门可能通、本机未验证”结论已被真机结果 supersede；§7 中 AMS、最终构建真实播放两项同理。原文保留作过程记录，本节为当前结论。
+
+### AMS BLE 中央直连成立
+
+- 扫描 Apple 广播、只连接已配对且暴露 AMS 服务的 iPhone，支持命令含 Play/Pause/Toggle/Next/Previous（0/1/2/3/4）；歌名/艺人/专辑/时长/进度/播放状态真数据进前端，播放/暂停实测通过，上一首/下一首未实测切歌。
+- 订阅不回放当前值：iOS 只在属性变化时通知，重连后 artist/duration 为空/0 导致进度恒 0；连接后经 EntityAttribute 主动读一遍 Player/Track 属性修复（日志 `ams-attribute-read`），elapsed 按 playbackRate 本地插值。
+- 网易云元数据不稳定：标题轮换歌词/制作信息行，艺人轮换变体（如拼歌名段）；封面身份按艺人首段+专辑，避免变体清掉已找到的封面。
+- AMS 地址轮换后的自动重连未验证。
+
+### 双声：原生监听与桥接并行
+
+- 根因：Windows「监听此设备」开启（注册表 VT_BOOL True），svchost 原生会话与 PhoneAudio 桥接会话同时在耳机出声，桥接延迟造成回声感；单实例/单 BridgeSession 已排除。
+- 修复：`NativeA2dpSessionGuard` 关闭监听、静音带采集端点 GUID 标记的原生会话、周期复查，不自动恢复（恢复会在停止后让原生路径重新出声）。日志 `listen-state enabled=True` → `listen-disabled`，原生会话 Inactive/静音/峰值 0；继续/停止恢复不双声，用户耳确认单声。
+
+### 音质上限与延迟/缓冲
+
+- 编码 AAC 为上限、无损不可能，用户接受；优化只做本机延迟/缓冲，不改编码与重采样路径。
+- 链路：采集 20 ms 分块（默认约 100 ms 突发使水位锯齿 >100 ms，低缓冲必欠载）→ rebuffer 门（欠载/暂停/切歌重新蓄水，首次蓄至目标 50% 最低 30 ms，重复欠载/长 hold 蓄满，5 ms 淡入淡出，积压修剪）→ 漂移校正（水位 EMA 反馈，死区 ±8 ms，上限 ±0.1%、斜率 200 ppm/s，32-tap Hann sinc）→ WDL 重采样 → WasapiOut 50 ms（原 100 ms）。
+- 档位：低延迟 80→60 ms、均衡 120、更稳定 160，手动下限 60→40 ms（40 ms 未实测）。实机：60 ms 档连续播放零欠载，暂停 32 s 恢复蓄水 60 ms 出声，自然切歌过渡正常；曾有 4 次约 40 ms 短 rebuffer（疑似拖进度/蓝牙抖动）按设计恢复。
+- 总延迟约 260–360 ms 为估算（蓝牙 + 缓冲 + WasapiOut + 采集/重采样），未实测；A/V Sync 未测。30–60 分钟长测、锁屏/休眠恢复、输出热切换未验证。
+
+### 电平曲线流畅度与平滑（显示层）
+
+- 卡因：宿主 200 ms 推送、前端只在推送时重绘且整条左移一格，约 5 fps 跳格。修复：时间戳采样 + rAF 在 `now-220ms` 处 smoothstep 插值、18 s 窗口连续滚动，canvas/渐变缓存、DPR backing store、预分配点数组。
+- 后续平滑：sqrt 显示映射（安静段抬升、aria 保留真实线性值）+ 样本包络（攻击 k=0.62/释放 k=0.42）+ [1,2,3,2,1] 空间平滑两遍 + 二次贝塞尔过中点。均为显示层，不造假电平。
+
+### 联网封面与召回
+
+- AMS/ANCS 不给封面。门控（四字段齐全且稳定 >1.2 s）+ iTunes 查图 + 艺人/专辑双匹配打分（song 门槛 75，错艺人/错专辑拒绝）+ 简繁归一（OpenCC 字表）+ 600×600 + 魔数校验 + 艺人首段+专辑缓存 + 未命中 15 分钟不重试；查不到保留占位。
+- 召回是漏图主因：原 CN/TW/US song 搜索漏意大利专辑/单曲发行。改为三段扩宽（song 艺人+专辑 CN/TW/US → album 实体 CN/TW/IT/JP/HK/US、门槛 70+精确性规则 → song 艺人+真实标题段 CN/TW/US/JP），首个自信匹配即停，最佳被拒候选记日志。部署后用户确认封面准确；命中率仍随元数据完整度而定。
+
+### 拖动 seek：AMS 无绝对 seek，网易云忽略 skip
+
+- RemoteCommand 只有 0–13，无 SetPlaybackPosition；SkipForward=9/SkipBackward=10 单字节无参数、跳距由播放器决定；EntityAttribute 播放位置不可写；支持集只能靠通知得知（主动读返回 ProtocolError）。
+- 实现闭环差值 seek：反复 skip + EntityAttribute 回读位置学习跳距（`SeekPlanner`），剩余 ≤ 半个跳距停，精度上限为跳距一半；前端可拖、方向键 ±15 s、未知时长不可拖。
+- 真机（网易云，2026-12-27 12:37–12:40）：支持集含 9/10，但播放中三次、暂停中一次拖动后 jump 均为 0 s。结论：网易云广告 skip 却忽略，AMS 通道下无法 seek（同通道播放/暂停正常，非发送格式问题）。连续两跳不动后判定不支持、进度条只读+tooltip，切换播放器/支持集变化自动重置；响应 skip 的其他 App 落点精度未验证。
+
+### 证据位置（本节）
+
+- `runs/audio-opt-20261227/`（延迟/缓冲构建测试与 settings 备份）、`runs/curve-artwork-20261227/`、`runs/artwork-recall-20261227/`（test.log 110/110）、`runs/seek-20261227/`（test2.log 120/120、build3.log 0 警告 0 错误）；应用日志 `%LOCALAPPDATA%\Linked\logs\linked-20261227.jsonl`（`bridge-*`、`listen-*`、`ams-*`、`artwork-lookup`、`ui-seek`）。

@@ -1,0 +1,1795 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-theme-preference="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PhoneAudio — 手机音频接收</title>
+  <script>
+    (function () {
+      try {
+        var boot = window.__PHONEAUDIO_BOOT || null;
+        var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+        var systemDark = mq ? mq.matches : false;
+        var pref = boot && (boot.preference || boot.themePreference);
+        pref = pref === "light" || pref === "dark" ? pref : "auto";
+        var resolved = pref === "auto"
+          ? ((boot && boot.systemTheme ? boot.systemTheme === "dark" : systemDark) ? "dark" : "light")
+          : pref;
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.dataset.themePreference = pref;
+      } catch (e) {
+        document.documentElement.dataset.theme = "light";
+        document.documentElement.dataset.themePreference = "auto";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css?v=20261227-curve-artwork">
+  <script defer>
+(function () {
+  "use strict";
+
+  // The host owns every state decision and every visible string. This script listens to
+  // host messages, renders them into the fixed markup, and sends user intent back.
+  const webview = window.chrome && window.chrome.webview ? window.chrome.webview : null;
+  const root = document.documentElement;
+
+  const darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  const contrastQuery = window.matchMedia ? window.matchMedia("(prefers-contrast: more)") : null;
+  const forcedColorsQuery = window.matchMedia ? window.matchMedia("(forced-colors: active)") : null;
+  const reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+
+  // Level curve: host pushes a real level sample about every 200 ms.
+  // Keep timestamped samples and interpolate between them on rAF so the
+  // curve scrolls at display rate instead of jumping 5 times a second.
+  const levelSamples = []; // {t: performance.now(), v: 0..1}
+  const rowIds = ["statusValue0", "statusValue1", "statusValue2", "statusValue3", "outputValue", "statusValue5"];
+  const rowLabelIds = ["detailLabel0", "detailLabel1", "detailLabel2", "detailLabel3", "detailLabel4", "detailLabel5"];
+
+  let state = null;
+  let wasReceiving = false;
+  let themePreference = normalizePreference(root.dataset.themePreference);
+  let theme = root.dataset.theme === "dark" ? "dark" : "light";
+  let pendingFocus = null;
+  let lastAnnouncement = "";
+  let lastLogsSignature = "";
+  let lastOptionsSignature = "";
+  let lastQualityOptionsSignature = "";
+  let lastOutputDevicesSignature = "";
+  let outputQuery = "";
+  let outputExpanded = false;
+  let renderedScheduled = false;
+  let copyStatusTimer = 0;
+  let navTicking = false;
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function post(message) {
+    if (!webview) return;
+    try {
+      webview.postMessage(message);
+    } catch (error) {
+      if (window.console && console.error) console.error("PhoneAudio: postMessage failed", error);
+    }
+  }
+
+  function reportJsError(error, source) {
+    const message = error && error.message ? error.message : String(error || "Unknown error");
+    const stack = error && error.stack ? String(error.stack) : "";
+    post({
+      type: "jsError",
+      message: stack ? message + "\n" + stack : message,
+      source: source || "app.js",
+      line: error && typeof error.lineNumber === "number" ? error.lineNumber : 0,
+    });
+  }
+
+  window.addEventListener("error", function (event) {
+    if (!event || (!event.message && !event.error)) return;
+    post({
+      type: "jsError",
+      message: event.error && event.error.stack ? String(event.error.stack) : String(event.message || ""),
+      source: event.filename || "window.error",
+      line: typeof event.lineno === "number" ? event.lineno : 0,
+    });
+  });
+
+  window.addEventListener("unhandledrejection", function (event) {
+    reportJsError(event ? event.reason : null, "unhandledrejection");
+  });
+
+  function normalizePreference(value) {
+    return value === "light" || value === "dark" ? value : "auto";
+  }
+
+  function systemTheme() {
+    return darkQuery && darkQuery.matches ? "dark" : "light";
+  }
+
+  function probeFonts() {
+    const names = [
+      "Segoe UI Variable Display",
+      "Segoe UI Variable Text",
+      "Segoe UI",
+      "Microsoft YaHei UI",
+      "Consolas",
+      "SF Pro Display",
+      "SF Pro Text",
+      "PingFang SC",
+    ];
+    return names
+      .map(function (name) {
+        let available = false;
+        try {
+          available = document.fonts && document.fonts.check('16px "' + name + '"');
+        } catch (error) {
+          available = false;
+        }
+        return name + (available ? ":yes" : ":no");
+      })
+      .join(", ");
+  }
+
+  function applyThemeVisual() {
+    root.dataset.theme = theme;
+    root.dataset.themePreference = themePreference;
+    document.querySelectorAll(".theme-option").forEach(function (button) {
+      const pressed = button.dataset.pref === themePreference;
+      button.setAttribute("aria-pressed", pressed ? "true" : "false");
+    });
+  }
+
+  function applyContrastMode() {
+    const more = Boolean((contrastQuery && contrastQuery.matches) || (forcedColorsQuery && forcedColorsQuery.matches));
+    if (more) root.dataset.contrast = "more";
+    else delete root.dataset.contrast;
+  }
+
+  function setThemePreference(value) {
+    themePreference = normalizePreference(value);
+    theme = themePreference === "auto" ? systemTheme() : themePreference;
+    applyThemeVisual();
+    post({ type: "theme", preference: themePreference, resolved: theme });
+  }
+
+  function onSystemThemeChanged() {
+    if (themePreference !== "auto") return;
+    const resolved = systemTheme();
+    if (resolved === theme) return;
+    theme = resolved;
+    applyThemeVisual();
+    post({ type: "theme", preference: "auto", resolved: resolved });
+  }
+
+  function watchMedia(query, handler) {
+    if (!query) return;
+    if (query.addEventListener) query.addEventListener("change", handler);
+    else if (query.addListener) query.addListener(handler);
+  }
+
+  function setText(id, value) {
+    const node = $(id);
+    if (!node) return;
+    const text = value == null ? "" : String(value);
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  // User-facing copy: implementation details stay hidden, wording stays plain.
+  function cleanText(value) {
+    let t = value == null ? "" : String(value);
+    t = t.replace(/A2DP\s*Sink/gi, "").replace(/A2DP/gi, "")
+      .replace(/后端未接入/g, "即将支持")
+      .replace(/缓冲\s*\d+\s*ms/gi, "").replace(/缓冲/g, "")
+      .replace(/重连次数/g, "").replace(/采集端点|输出端点/g, "设备")
+      .replace(/媒体流（实际音频）|媒体流/g, "声音")
+      .replace(/未发现已绑定的 iPhone|未找到已配对 iPhone/g, "未找到已配对手机").replace(/配对（绑定）/g, "手机").replace(/系统默认输出/g, "当前使用").replace(/接收服务/g, "接收")
+      .replace(/\d+(\.\d+)?\s*(kHz|Hz|ms|MB|KB)\b/gi, "")
+      .replace(/\s*[·・|]\s*(?=[·・|]|$)/g, "").replace(/^[\s·・|：:，,]+/, "")
+      .replace(/\s{2,}/g, " ").trim();
+    return t;
+  }
+  function humanStatus(view) {
+    if (view.tone === "receiving") return "正在接收";
+    if (view.tone === "busy") return "正在连接…";
+    if (view.tone === "error") return "出了点问题";
+    const m = String(view.mainStatus || "");
+    if (/等待|未|停止|就绪|准备/.test(m)) return "还没连接";
+    return cleanText(m) || "还没连接";
+  }
+  function humanHint(view) {
+    if (view.tone === "receiving") return "";
+    if (view.tone === "busy") return "正在连接手机";
+    if (view.tone === "error") return cleanText(view.explanation) || "连接失败：检查手机蓝牙后重试";
+    if (/未找到|没有已配对/.test(String(view.mainStatus || "") + String(view.explanation || "")))
+      return "未找到已配对手机";
+    return "";
+  }
+  let currentPage = "receiver";
+  function showPage(id) {
+    if (!$(id)) id = "receiver";
+    currentPage = id;
+    ["receiver", "settings"].forEach(function (pageId) {
+      const page = $(pageId);
+      if (page) page.classList.toggle("is-active", pageId === id);
+    });
+    document.querySelectorAll(".primary-nav a").forEach(function (link) {
+      const active = link.dataset.nav === id;
+      link.classList.toggle("is-active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    window.scrollTo(0, 0);
+    if (id === "receiver") startLevelCurve();
+    else stopLevelCurve();
+  }
+
+  function setDescription(node, description, fallbackTitle) {
+    if (!node) return;
+    const value = description == null ? "" : String(description);
+    if (value) {
+      node.setAttribute("aria-description", value);
+      node.title = value;
+    } else {
+      node.removeAttribute("aria-description");
+      if (fallbackTitle) node.title = fallbackTitle;
+      else node.removeAttribute("title");
+    }
+  }
+
+  function setImage(id, dataUri) {
+    const image = $(id);
+    if (!image) return;
+    if (dataUri) {
+      if (image.getAttribute("src") !== dataUri) image.src = dataUri;
+      image.hidden = false;
+    } else {
+      image.removeAttribute("src");
+      image.hidden = true;
+    }
+  }
+
+  function setStatusAnnouncement(text) {
+    const value = text == null ? "" : String(text);
+    if (!value || value === lastAnnouncement) return;
+    lastAnnouncement = value;
+    const announcer = $("statusAnnouncer");
+    if (announcer) announcer.textContent = value;
+  }
+
+  function renderLogs(logView, text, emptyText) {
+    const hadContent = logView.dataset.populated === "true";
+    const previousTop = logView.scrollTop;
+
+    logView.textContent = "";
+    if (!text) {
+      const empty = document.createElement("span");
+      empty.className = "log-empty";
+      empty.textContent = emptyText || "";
+      logView.appendChild(empty);
+      logView.dataset.populated = "false";
+      logView.scrollTop = 0;
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    const pattern = /^(\d{2}:\d{2}:\d{2})\s+(\S+)\s+(.*)$/;
+    text.split(/\r?\n/).forEach(function (line) {
+      if (!line.length) return;
+      const row = document.createElement("span");
+      row.className = "log-line";
+      const match = pattern.exec(line);
+      if (!match) {
+        const message = document.createElement("span");
+        message.className = "log-msg";
+        message.textContent = line;
+        row.appendChild(message);
+      } else {
+        const level = match[2];
+        if (/^warn/i.test(level)) row.dataset.level = "warn";
+        else if (/^(err|fatal|crit)/i.test(level)) row.dataset.level = "error";
+        const time = document.createElement("span");
+        time.className = "log-time";
+        time.textContent = match[1];
+        const levelNode = document.createElement("span");
+        levelNode.className = "log-level";
+        levelNode.textContent = level;
+        const message = document.createElement("span");
+        message.className = "log-msg";
+        message.textContent = match[3];
+        row.appendChild(time);
+        row.appendChild(document.createTextNode(" "));
+        row.appendChild(levelNode);
+        row.appendChild(document.createTextNode(" "));
+        row.appendChild(message);
+      }
+      fragment.appendChild(row);
+    });
+    logView.appendChild(fragment);
+    logView.dataset.populated = "true";
+    logView.scrollTop = hadContent ? previousTop : 0;
+  }
+
+  function showCopyStatus(text) {
+    const status = $("copyStatus");
+    if (!status) return;
+    status.textContent = text;
+    window.clearTimeout(copyStatusTimer);
+    copyStatusTimer = window.setTimeout(function () {
+      status.textContent = "";
+    }, 2200);
+  }
+
+  function fallbackCopy(text) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "0";
+    area.style.left = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch (error) {
+      copied = false;
+    }
+    document.body.removeChild(area);
+    const logView = $("logView");
+    if (logView) {
+      try { logView.focus({ preventScroll: true }); } catch (error) { logView.focus(); }
+    }
+    return copied;
+  }
+
+  function copyLogs() {
+    const text = state && state.detail && state.detail.logs ? state.detail.logs.text || "" : "";
+    if (!text) {
+      showCopyStatus("暂无可复制的事件");
+      return;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { showCopyStatus("已复制"); },
+        function () { showCopyStatus(fallbackCopy(text) ? "已复制" : "复制失败"); }
+      );
+    } else {
+      showCopyStatus(fallbackCopy(text) ? "已复制" : "复制失败");
+    }
+  }
+
+  function tryPendingFocus() {
+    if (!pendingFocus) return;
+    const target = $(pendingFocus);
+    if (!target) return;
+    if (target.disabled) return;
+    if (target.closest("[hidden]") || target.closest(".tech-hidden")) { pendingFocus = null; return; }
+    try {
+      target.focus({ preventScroll: true });
+    } catch (error) {
+      try { target.focus(); } catch (ignored) { return; }
+    }
+    if (document.activeElement === target) {
+      pendingFocus = null;
+      scheduleRendered();
+    }
+  }
+
+  function reportRendered() {
+    if (!state) return;
+    const active = document.activeElement;
+    post({
+      type: "rendered",
+      rev: state.rev,
+      stateKey: state.stateKey || "",
+      activeElement: active ? active.id || active.tagName.toLowerCase() : "",
+      scrollTop: window.scrollY || 0,
+      scrollHeight: document.documentElement.scrollHeight,
+      clientHeight: window.innerHeight,
+    });
+  }
+
+  function scheduleRendered() {
+    if (renderedScheduled) return;
+    renderedScheduled = true;
+    const raf = window.requestAnimationFrame || function (callback) { return window.setTimeout(callback, 16); };
+    raf(function () {
+      raf(function () {
+        renderedScheduled = false;
+        reportRendered();
+      });
+    });
+  }
+
+  // ---- Level curve (interpolated) ----
+  // The host samples the real level roughly every 200 ms and dedupes
+  // unchanged view models, so drawing only on push gave a 5 fps curve that
+  // jumped one history step at a time. Instead: store timestamped samples,
+  // render on requestAnimationFrame, and evaluate the curve at
+  // (now - LEVEL_LAG_MS) with smoothstep interpolation between neighbouring
+  // samples. Values still come only from the host; frames in between are
+  // interpolation, not invented signal. The visible window keeps the old
+  // timescale (90 samples x 200 ms = 18 s).
+  const LEVEL_WINDOW_MS = 18000;
+  const LEVEL_LAG_MS = 220; // about one host period, so the newest segment interpolates
+  const levelCurve = {
+    canvas: null, ctx: null, gradient: null, gradH: 0,
+    rafId: 0, running: false, lastSignal: false, lastAria: "",
+    pts: new Float32Array(512), // reused x/y pairs, no per-frame allocation
+    smooth: new Float32Array(256), // reused y smoothing buffer
+  };
+  function levelReducedMotion() {
+    return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+  }
+  function levelValueAt(time) {
+    const n = levelSamples.length;
+    if (!n) return 0;
+    if (time <= levelSamples[0].t) return levelSamples[0].v;
+    if (time >= levelSamples[n - 1].t) return levelSamples[n - 1].v;
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (levelSamples[mid].t <= time) lo = mid; else hi = mid;
+    }
+    const a = levelSamples[lo], b = levelSamples[hi];
+    const span = b.t - a.t;
+    if (span <= 0) return b.v;
+    let u = (time - a.t) / span;
+    u = u * u * (3 - 2 * u); // smoothstep: no velocity kink at samples
+    return a.v + (b.v - a.v) * u;
+  }
+  function drawLevelCurve(now) {
+    const canvas = levelCurve.canvas || (levelCurve.canvas = $("levelCurve"));
+    if (!canvas || !canvas.getContext) return;
+    const ctx = levelCurve.ctx || (levelCurve.ctx = canvas.getContext("2d"));
+    if (!ctx) return;
+    // Match the backing store to the displayed size (capped DPR) only when
+    // it actually changed; the old fixed 900x160 was scaled down every frame.
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = canvas.clientWidth || 0, cssH = canvas.clientHeight || 0;
+    if (!cssW || !cssH) return;
+    const W = Math.round(cssW * dpr), H = Math.round(cssH * dpr);
+    if (canvas.width !== W || canvas.height !== H) {
+      canvas.width = W; canvas.height = H;
+      levelCurve.gradient = null;
+    }
+    if (!levelCurve.gradient || levelCurve.gradH !== H) {
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, "rgba(0,102,255,.35)");
+      grad.addColorStop(1, "rgba(0,102,255,0)");
+      levelCurve.gradient = grad;
+      levelCurve.gradH = H;
+    }
+    const end = now - LEVEL_LAG_MS;
+    const start = end - LEVEL_WINDOW_MS;
+    // One point about every 3 CSS px is plenty for a smooth line.
+    const count = Math.max(24, Math.min(256, Math.round(cssW / 3)));
+    const pts = levelCurve.pts;
+    const base = H - 6 * dpr, amp = Math.max(4 * dpr, H - 14 * dpr);
+    for (let i = 0; i < count; i++) {
+      const t = start + (i / (count - 1)) * LEVEL_WINDOW_MS;
+      // Sqrt display mapping: quiet passages rise visibly, loud peaks
+      // still cap at 1 (no overflow). Silence stays at the 0.02 floor.
+      // Aria/meter values keep the host's true linear level.
+      const v = Math.max(0.02, Math.sqrt(Math.max(0, Math.min(1, levelValueAt(t)))));
+      pts[i * 2] = (i / (count - 1)) * W;
+      pts[i * 2 + 1] = base - v * amp;
+    }
+    // Round off sharp peaks: two passes of a [1,2,3,2,1] kernel over the
+    // display points. A single loud 200 ms sample otherwise forms a needle
+    // tip that aliases/flickers as it scrolls sub-pixel by sub-pixel.
+    // Display only; host samples and aria values stay untouched.
+    const smooth = levelCurve.smooth;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < count; i++) {
+        const y0 = pts[Math.max(0, i - 2) * 2 + 1];
+        const y1 = pts[Math.max(0, i - 1) * 2 + 1];
+        const y2 = pts[i * 2 + 1];
+        const y3 = pts[Math.min(count - 1, i + 1) * 2 + 1];
+        const y4 = pts[Math.min(count - 1, i + 2) * 2 + 1];
+        smooth[i] = (y0 + 2 * y1 + 3 * y2 + 2 * y3 + y4) / 9;
+      }
+      for (let i = 0; i < count; i++) pts[i * 2 + 1] = smooth[i];
+    }
+    // Stroke/fill through segment midpoints with quadratic curves so no
+    // hard corners remain at sample points.
+    function traceCurve() {
+      ctx.moveTo(pts[0], pts[1]);
+      for (let i = 1; i < count - 1; i++) {
+        const mx = (pts[i * 2] + pts[(i + 1) * 2]) / 2;
+        const my = (pts[i * 2 + 1] + pts[(i + 1) * 2 + 1]) / 2;
+        ctx.quadraticCurveTo(pts[i * 2], pts[i * 2 + 1], mx, my);
+      }
+      ctx.lineTo(pts[(count - 1) * 2], pts[(count - 1) * 2 + 1]);
+    }
+    ctx.clearRect(0, 0, W, H);
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(pts[0], pts[1]);
+    traceCurve();
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fillStyle = levelCurve.gradient;
+    ctx.fill();
+    ctx.beginPath();
+    traceCurve();
+    ctx.strokeStyle = "#0066ff";
+    ctx.lineWidth = Math.max(1.5, 1.8 * dpr);
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+  }
+  function levelCurveFrame(now) {
+    levelCurve.rafId = 0;
+    if (!levelCurve.running) return;
+    drawLevelCurve(now);
+    // Keep animating while there is signal or the curve is still settling;
+    // once flat and silent, stop and let the next host push restart us.
+    const last = levelSamples.length ? levelSamples[levelSamples.length - 1] : null;
+    const settled = !levelCurve.lastSignal && (!last || last.v <= 0.001) &&
+      levelValueAt(now - LEVEL_LAG_MS - LEVEL_WINDOW_MS / 2) <= 0.001 &&
+      levelSamples.every(function (s) { return s.v <= 0.001 || now - s.t > LEVEL_WINDOW_MS; });
+    if (settled) { levelCurve.running = false; return; }
+    levelCurve.rafId = window.requestAnimationFrame(levelCurveFrame);
+  }
+  function startLevelCurve() {
+    if (levelCurve.running) return;
+    if (currentPage !== "receiver" || document.hidden) return;
+    if (levelReducedMotion()) { drawLevelCurve(performance.now()); return; }
+    if (!window.requestAnimationFrame) { drawLevelCurve(performance.now()); return; }
+    levelCurve.running = true;
+    levelCurve.rafId = window.requestAnimationFrame(levelCurveFrame);
+  }
+  function stopLevelCurve() {
+    levelCurve.running = false;
+    if (levelCurve.rafId && window.cancelAnimationFrame) {
+      window.cancelAnimationFrame(levelCurve.rafId);
+    }
+    levelCurve.rafId = 0;
+  }
+
+  function updateBridgeMeter(bridge, meterCaption) {
+    const meter = $("bridgeMeter");
+    if (!meter) return;
+    const level = Math.max(0, Math.min(1, Number(bridge.level) || 0));
+    const signal = Boolean(bridge.signal);
+    const now = performance.now();
+    let value = signal ? level : 0;
+    const lastSample = levelSamples.length ? levelSamples[levelSamples.length - 1] : null;
+    // Envelope smoothing (display only): a lone loud sample becomes a
+    // needle whose tip flickers while scrolling. Blend toward the
+    // previous sample — quicker on attack, gentler on release.
+    if (lastSample && now - lastSample.t < 600) {
+      const k = value > lastSample.v ? 0.62 : 0.42;
+      value = lastSample.v + (value - lastSample.v) * k;
+      if (value < 0.0015) value = 0;
+    }
+    if (!lastSample || now - lastSample.t >= 40) {
+      levelSamples.push({ t: now, v: value });
+    } else {
+      lastSample.v = value; // coalesce bursts inside one host period
+    }
+    const cutoff = now - LEVEL_WINDOW_MS - 1000;
+    while (levelSamples.length > 2 && levelSamples[1].t < cutoff) levelSamples.shift();
+    levelCurve.lastSignal = signal;
+    if (meter.classList.contains("is-signal") !== signal) {
+      meter.classList.toggle("is-signal", signal);
+    }
+    const aria = Math.round(level * 100) + "|" + (bridge.levelText || "") + "|" +
+      (bridge.meterAccessibleName || "");
+    if (aria !== levelCurve.lastAria) {
+      levelCurve.lastAria = aria;
+      meter.setAttribute("aria-valuenow", String(Math.round(level * 100)));
+      meter.setAttribute("aria-valuetext", bridge.levelText || "");
+      meter.setAttribute("aria-label", bridge.meterAccessibleName || "手机音频电平");
+      const label = meterCaption && bridge.levelText ? meterCaption + " · " + bridge.levelText : bridge.levelText || "";
+      setText("bridgeLevelText", label);
+    }
+    if (levelReducedMotion()) drawLevelCurve(now);
+    else startLevelCurve();
+  }
+
+  function applyDevice(device) {
+    const select = $("deviceCombo");
+    const wrap = $("deviceSelectWrap");
+    const readOnly = $("deviceReadOnly");
+    const visible = Boolean(device.comboVisible);
+
+    if (wrap) wrap.hidden = !visible;
+    if (readOnly) {
+      readOnly.hidden = visible;
+      setText("deviceReadOnly", cleanText(device.readOnlyText) || "还没找到手机");
+      readOnly.setAttribute("aria-label", device.readOnlyAccessibleName || "");
+    }
+    setText("deviceCaption", "来源手机");
+    if (!select) return;
+
+    const options = Array.isArray(device.options) ? device.options : [];
+    const signature = JSON.stringify(options);
+    if (signature !== lastOptionsSignature) {
+      lastOptionsSignature = signature;
+      select.textContent = "";
+      options.forEach(function (option) {
+        const node = document.createElement("option");
+        node.value = option.value == null ? "" : String(option.value);
+        node.textContent = option.label == null ? "" : String(option.label);
+        select.appendChild(node);
+      });
+    }
+    if (device.selected != null) {
+      const selected = String(device.selected);
+      if (select.value !== selected) select.value = selected;
+    }
+    select.disabled = !device.comboEnabled;
+    select.setAttribute("aria-label", device.accessibleName || "iPhone 音频来源，已选");
+    setDescription(select, device.description);
+  }
+
+  function applyCheckbox(inputId, labelId, descriptionId, check) {
+    const input = $(inputId);
+    if (!input || !check) return;
+    input.checked = Boolean(check.checked);
+    input.disabled = check.enabled === false;
+    const copy = {
+      autoReconnectCheck: ["断开后自动重新连接", "连接断开后自动重新连接手机"],
+      autoConnectCheck: ["打开应用时自动连接", "打开 PhoneAudio 时自动连接所选手机"],
+      startWithWindowsCheck: ["开机时自动打开", "登录 Windows 后自动打开 PhoneAudio"],
+      onlineArtworkCheck: ["联网获取封面", "切歌时把艺人、专辑和歌名发给 Apple iTunes 查询封面图，图片缓存在本机；关闭后只显示默认占位图"],
+    }[inputId];
+    setText(labelId, copy ? copy[0] : cleanText(check.label));
+    setText(descriptionId, "");
+    setDescription(input, copy ? copy[1] : "");
+  }
+
+  function qualityLabel(value) {
+    if (value === "low") return "低延迟";
+    if (value === "stable") return "更稳定";
+    return "均衡";
+  }
+  function syncQualitySegments(quality) {
+    const wrap = $("qualitySegments");
+    if (!wrap) return;
+    const order = { low: 0, auto: 1, stable: 2 };
+    const options = (Array.isArray(quality.options) && quality.options.length
+      ? quality.options.slice() : [{ value: "low" }, { value: "auto" }, { value: "stable" }])
+      .sort(function (a, b) { return (order[a.value] ?? 9) - (order[b.value] ?? 9); });
+    const sig = options.map(function (o) { return o.value; }).join(",");
+    if (wrap.dataset.sig !== sig) {
+      wrap.dataset.sig = sig;
+      wrap.textContent = "";
+      options.forEach(function (option) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "segment";
+        btn.dataset.value = String(option.value);
+        btn.textContent = qualityLabel(option.value);
+        btn.addEventListener("click", function () {
+          const select = $("qualitySelect");
+          if (select) select.value = btn.dataset.value;
+          post({ type: "quality", value: btn.dataset.value });
+          syncQualitySegments({ options: options, value: btn.dataset.value, enabled: quality.enabled });
+        });
+        wrap.appendChild(btn);
+      });
+    }
+    wrap.querySelectorAll(".segment").forEach(function (btn) {
+      const active = btn.dataset.value === String(quality.value || "auto");
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.disabled = quality.enabled === false;
+    });
+  }
+  function applyAudio(audio) {
+    if (!audio || typeof audio !== "object") return;
+    setText("audioKicker", "");
+    setText("audioSettingsHeading", "听感");
+    const buffer = audio.buffer || {};
+    setText("bufferLabel", buffer.label);
+    setText("bufferDescription", buffer.description);
+    setText("bufferValue", buffer.valueText);
+    const bufferValue = $("bufferValue");
+    if (bufferValue) bufferValue.setAttribute("aria-label", buffer.valueAccessibleName || "");
+    const decrease = $("bufferDecrease");
+    if (decrease) {
+      decrease.disabled = buffer.enabled === false || buffer.canDecrease === false;
+      decrease.setAttribute("aria-label", buffer.decreaseLabel || "");
+    }
+    const increase = $("bufferIncrease");
+    if (increase) {
+      increase.disabled = buffer.enabled === false || buffer.canIncrease === false;
+      increase.setAttribute("aria-label", buffer.increaseLabel || "");
+    }
+
+    const quality = audio.quality || {};
+    setText("qualityLabel", "听感");
+    setText("qualityDescription", "");
+    const select = $("qualitySelect");
+    if (select) {
+      const options = Array.isArray(quality.options) ? quality.options : [];
+      const signature = JSON.stringify(options);
+      if (signature !== lastQualityOptionsSignature) {
+        lastQualityOptionsSignature = signature;
+        select.textContent = "";
+        options.forEach(function (option) {
+          const node = document.createElement("option");
+          node.value = option.value == null ? "" : String(option.value);
+          node.textContent = qualityLabel(option.value);
+          select.appendChild(node);
+        });
+      }
+      if (quality.value != null) {
+        const value = String(quality.value);
+        if (select.value !== value) select.value = value;
+      }
+      select.disabled = quality.enabled === false;
+      select.setAttribute("aria-label", quality.accessibleName || quality.label || "");
+      setDescription(select, quality.description);
+    }
+    setText("audioNote", ""); syncQualitySegments(quality);
+  }
+
+  function outputMatches(device, query) {
+    if (!query) return true;
+    const haystack = [device.name, device.meta, device.accessibleName]
+      .filter(Boolean)
+      .join(" ")
+      .toLocaleLowerCase();
+    return haystack.indexOf(query) >= 0;
+  }
+
+  function createOutputDevice(device) {
+    const label = document.createElement("label");
+    label.className = "output-device";
+    label.dataset.deviceId = device.id == null ? "" : String(device.id);
+
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "outputDevice";
+    input.className = "output-device-input";
+    input.value = device.id == null ? "" : String(device.id);
+    label.appendChild(input);
+
+    const icon = document.createElement("span");
+    icon.className = "output-device-icon";
+    icon.setAttribute("aria-hidden", "true");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", device.isHeadphones ? "#i-headphones" : "#i-speaker");
+    svg.appendChild(use);
+    icon.appendChild(svg);
+    label.appendChild(icon);
+
+    const copy = document.createElement("span");
+    copy.className = "output-device-copy";
+    const name = document.createElement("span");
+    name.className = "output-device-name";
+    name.textContent = device.name == null ? "" : String(device.name);
+    const meta = document.createElement("span");
+    meta.className = "output-device-meta";
+    meta.textContent = cleanText(device.meta);
+    copy.appendChild(name);
+    copy.appendChild(meta);
+    label.appendChild(copy);
+
+    const mark = document.createElement("span");
+    mark.className = "output-device-mark";
+    mark.setAttribute("aria-hidden", "true");
+    label.appendChild(mark);
+
+    return label;
+  }
+
+  function setOutputExpanded(expanded) {
+    outputExpanded = Boolean(expanded);
+    const list = $("outputDeviceList");
+    const toggle = $("outputDeviceCurrent");
+    if (list) list.hidden = !outputExpanded;
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", outputExpanded ? "true" : "false");
+      toggle.classList.toggle("is-expanded", outputExpanded);
+    }
+  }
+
+  function updateOutputCurrent(device, total, enabled) {
+    const toggle = $("outputDeviceCurrent");
+    if (!toggle) return;
+    const has = Boolean(device);
+    setText("outputCurrentName", has ? String(device.name || "输出设备") : "暂无输出设备");
+    const meta = has ? cleanText(device.meta) : "";
+    setText("outputCurrentMeta", has ? (meta && meta !== "当前使用" ? "当前使用 · " + meta : "当前使用") : "");
+    setText("outputCurrentCount", total > 1 ? total + " 个设备" : "");
+    const use = $("outputCurrentIconUse");
+    if (use) use.setAttribute("href", has && device.isHeadphones ? "#i-headphones" : "#i-speaker");
+    toggle.disabled = !has || enabled === false;
+    toggle.setAttribute("aria-label", has
+      ? "输出设备，当前使用" + String(device.name || "") + (outputExpanded ? "，点按收起" : "，点按展开选择")
+      : "输出设备，暂无可用设备");
+    if (!has && outputExpanded) setOutputExpanded(false);
+  }
+
+  function renderOutputDevices(output) {
+    const list = $("outputDeviceList");
+    if (!list) return;
+    const devices = Array.isArray(output.devices) ? output.devices : [];
+    const active = document.activeElement;
+    const listHadFocus = Boolean(active && list.contains(active));
+    const focusedValue = listHadFocus && active.classList && active.classList.contains("output-device-input")
+      ? active.value
+      : "";
+
+    const signature = JSON.stringify(devices.map(function (device) {
+      return [device.id, device.name, device.meta, Boolean(device.isHeadphones)];
+    }));
+    if (signature !== lastOutputDevicesSignature) {
+      lastOutputDevicesSignature = signature;
+      list.textContent = "";
+      devices.forEach(function (device) {
+        list.appendChild(createOutputDevice(device));
+      });
+    }
+
+    const query = outputQuery.trim().toLocaleLowerCase();
+    let visibleCount = 0;
+    const byId = {};
+    devices.forEach(function (device) {
+      byId[device.id == null ? "" : String(device.id)] = device;
+    });
+    Array.prototype.forEach.call(list.querySelectorAll(".output-device"), function (row) {
+      const device = byId[row.dataset.deviceId] || {};
+      const input = row.querySelector(".output-device-input");
+      const matched = outputMatches(device, query);
+      row.hidden = !matched;
+      if (!matched) return;
+      visibleCount += 1;
+      if (!input) return;
+      input.checked = Boolean(device.isDefault);
+      input.disabled = output.enabled === false;
+      row.classList.toggle("is-current", Boolean(device.isDefault));
+      const mark = row.querySelector(".output-device-mark");
+      if (mark) mark.textContent = device.isDefault ? "当前使用" : "";
+      const meta = row.querySelector(".output-device-meta");
+      if (meta) meta.textContent = device.isDefault ? "" : cleanText(device.meta);
+      input.setAttribute("aria-label", (device.name || "") + (device.isDefault ? "，当前使用" : ""));
+    });
+
+    if (listHadFocus && outputExpanded) {
+      const inputs = list.querySelectorAll(".output-device-input");
+      let restore = null;
+      Array.prototype.forEach.call(inputs, function (input) {
+        if (focusedValue && input.value === focusedValue) restore = input;
+        else if (!restore && !focusedValue && input.checked) restore = input;
+      });
+      if (restore) restore.focus();
+    }
+
+    if (query) {
+      const format = output.filteredCountFormat || "";
+      setText("outputDevicesCount", "");
+    } else {
+      setText("outputDevicesCount", "");
+    }
+
+    const empty = $("outputDeviceEmpty");
+    if (empty) {
+      let message = "";
+      if (!output.hasError && devices.length === 0) message = output.emptyText || "";
+      else if (!output.hasError && devices.length > 0 && visibleCount === 0) message = output.noMatchText || "";
+      empty.textContent = message;
+      empty.hidden = !message;
+    }
+
+    let current = null;
+    devices.forEach(function (device) { if (!current && device.isDefault) current = device; });
+    if (!current && devices.length) current = devices[0];
+    updateOutputCurrent(current, devices.length, output.enabled);
+    const listNode = $("outputDeviceList");
+    if (listNode) listNode.hidden = !outputExpanded;
+  }
+
+  function applyOutputDevices(output) {
+    if (!output || typeof output !== "object") return;
+    setText("outputDevicesHeading", "输出设备");
+    setText("outputDevicesDescription", "");
+    setText("outputSearchLabel", output.searchLabel);
+
+    const search = $("outputDeviceSearch");
+    if (search) {
+      search.placeholder = "搜索设备";
+      search.setAttribute("aria-label", output.searchAccessibleName || output.searchLabel || "");
+      search.disabled = output.enabled === false;
+    }
+
+    const error = $("outputDevicesError");
+    if (error) {
+      const message = output.hasError ? cleanText(output.errorText) || "没找到可用的耳机或音箱" : "";
+      if (error.textContent !== message) error.textContent = message;
+      error.hidden = !message;
+    }
+    const feedback = $("outputDevicesFeedback");
+    if (feedback) {
+      const message = cleanText(output.feedback);
+      if (feedback.textContent !== message) feedback.textContent = message;
+      feedback.hidden = !message;
+    }
+
+    renderOutputDevices(output);
+  }
+
+
+  function formatClock(seconds) {
+    const n = Number(seconds);
+    if (!isFinite(n) || n < 0) return "--:--";
+    const total = Math.floor(n);
+    return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
+  }
+  // Playback info (reserved): host may push view.nowPlaying =
+  // { title, artist, album, artworkDataUri, elapsedSeconds, durationSeconds,
+  //   isPlaying, canPrevious, canNext, canPlayPause }. Absent data shows an
+  // empty state and keeps every transport button disabled: the AMS backend
+  // is not verified yet, so the page must not pretend it can control the
+  // iPhone. Clicks post {type:"previousTrack"|"nextTrack"|"playPause"}.
+  // Progress clock: host elapsed is a point-in-time value, so tick it
+  // locally while playing and rebase when the host value jumps (seek,
+  // track change, pause/resume). Unknown duration shows --:--, not 0:00.
+  const npClock = { baseElapsed: NaN, baseAt: 0, duration: NaN, playing: false, has: false, canSeek: false };
+  // Drag-to-seek: while dragging, the bar shows the target time and host
+  // pushes must not override it; after release the optimistic position is
+  // held briefly while the host skip loop catches up. AMS has no absolute
+  // seek, so the host lands within half the player's skip interval.
+  const npSeek = { dragging: false, target: NaN, holdUntil: 0 };
+  function renderNpProgress() {
+    const dur = npClock.duration;
+    let el = npSeek.dragging && isFinite(npSeek.target) ? npSeek.target : npClock.baseElapsed;
+    if (!npSeek.dragging && npClock.playing && isFinite(el)) el += (performance.now() - npClock.baseAt) / 1000;
+    if (isFinite(dur) && dur > 0 && isFinite(el)) el = Math.max(0, Math.min(dur, el));
+    const pct = isFinite(dur) && dur > 0 && isFinite(el) ? Math.max(0, Math.min(100, el / dur * 100)) : 0;
+    const fill = $("nowPlayingProgressFill");
+    if (fill) fill.style.width = pct.toFixed(1) + "%";
+    const thumb = $("nowPlayingProgressThumb");
+    if (thumb) thumb.style.left = pct.toFixed(1) + "%";
+    const bar = $("nowPlayingProgress");
+    if (bar) {
+      bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+      bar.classList.toggle("can-seek", Boolean(npClock.canSeek));
+      bar.classList.toggle("seeking", Boolean(npSeek.dragging));
+      bar.title = npClock.canSeek ? "拖动调整播放进度" : "当前播放器不支持拖动调整进度";
+      if (npClock.canSeek) bar.setAttribute("tabindex", "0"); else bar.removeAttribute("tabindex");
+    }
+    setText("nowPlayingElapsed", npClock.has && isFinite(el) ? formatClock(el) : "--:--");
+    setText("nowPlayingDuration", npClock.has && isFinite(dur) && dur > 0 ? formatClock(dur) : "--:--");
+  }
+  setInterval(renderNpProgress, 500);
+  function applyNowPlaying(np) {
+    const has = Boolean(np && (np.title || np.artist));
+    setText("nowPlayingTitle", has ? String(np.title || "未知标题") : "暂无播放信息");
+    const sub = has ? [np.artist, np.album].filter(Boolean).join(" · ") : "";
+    setText("nowPlayingArtist", sub);
+    const img = $("nowPlayingCover"), ph = $("nowPlayingCoverPlaceholder");
+    if (img && ph) {
+      const art = has && np.artworkDataUri ? String(np.artworkDataUri) : "";
+      if (art) { if (img.getAttribute("src") !== art) img.src = art; img.hidden = false; ph.hidden = true; }
+      else { img.removeAttribute("src"); img.hidden = true; ph.hidden = false; }
+    }
+    const dur = has ? Number(np.durationSeconds) : NaN;
+    const el = has ? Number(np.elapsedSeconds) : NaN;
+    const nowMs = performance.now();
+    const predicted = isFinite(npClock.baseElapsed)
+      ? npClock.baseElapsed + (npClock.playing ? (nowMs - npClock.baseAt) / 1000 : 0)
+      : NaN;
+    // During a drag (and briefly after release, while the host skip loop
+    // is still moving the phone) the local target wins over host pushes;
+    // once the host position catches up, normal rebasing resumes.
+    const seekHolding = npSeek.dragging ||
+      (nowMs < npSeek.holdUntil && isFinite(el) && isFinite(predicted) && Math.abs(el - predicted) > 2);
+    if (!seekHolding && (!has || !isFinite(el) || !isFinite(predicted) ||
+        Math.abs(el - predicted) > 2 || Boolean(np.isPlaying) !== npClock.playing)) {
+      npClock.baseElapsed = el;
+      npClock.baseAt = nowMs;
+    }
+    npClock.duration = dur;
+    npClock.canSeek = Boolean(has && np.canSeek && isFinite(dur) && dur > 0);
+    npClock.playing = has && Boolean(np.isPlaying);
+    npClock.has = has;
+    const pct = isFinite(dur) && dur > 0 && isFinite(el) ? Math.max(0, Math.min(100, el / dur * 100)) : 0;
+    renderNpProgress(); // fill, aria and both time labels (unknown duration = --:--)
+    const prev = $("prevTrackButton"), next = $("nextTrackButton");
+    if (prev) prev.disabled = !(np && np.canPrevious);
+    if (next) next.disabled = !(np && np.canNext);
+    const playPause = $("playPauseButton");
+    const canPlayPause = Boolean(np && np.canPlayPause);
+    const isPlaying = Boolean(np && np.isPlaying);
+    if (playPause) {
+      playPause.disabled = !canPlayPause;
+      playPause.dataset.playing = isPlaying ? "true" : "false";
+      playPause.setAttribute("aria-label", isPlaying ? "暂停" : "播放");
+      playPause.title = canPlayPause ? (isPlaying ? "暂停" : "播放") : "播放/暂停（待 AMS 后端）";
+      setText("playPauseButtonLabel", canPlayPause ? (isPlaying ? "暂停" : "播放") : "播放/暂停");
+    }
+    const note = $("transportNote");
+    if (note) note.hidden = canPlayPause;
+  }
+
+  function applyView(view) {
+    if (!view || typeof view !== "object") return;
+    state = view;
+
+    root.dataset.state = view.stateKey || "";
+    themePreference = normalizePreference(view.themePreference);
+    theme = view.theme === "dark" ? "dark" : "light";
+    applyThemeVisual();
+
+    document.title = "PhoneAudio — 手机音频接收";
+    (function () {
+      const brand = String(view.brand || "PhoneAudio");
+      const node = $("brandName");
+      if (node && node.dataset.brand !== brand) {
+        node.dataset.brand = brand;
+        node.textContent = "";
+        const cut = brand.toLowerCase().lastIndexOf("audio");
+        if (cut > 0) {
+          node.appendChild(document.createTextNode(brand.slice(0, cut)));
+          const audio = document.createElement("span");
+          audio.className = "brand-audio";
+          audio.textContent = brand.slice(cut);
+          node.appendChild(audio);
+        } else node.textContent = brand;
+      }
+    })();
+    setText("brandSub", "");
+    setImage("brandIcon", view.iconDataUri);
+    setImage("aboutIcon", view.iconDataUri);
+
+    // Main status
+    const pill = $("statusPill");
+    if (pill) {
+      pill.dataset.state = view.tone || "neutral";
+      pill.classList.toggle("is-pulsing", Boolean(view.dotPulse));
+    }
+    setText("statusTitle", humanStatus(view)); setText("detailStatusText", humanStatus(view));
+    const statusTitle = $("statusTitle");
+    if (statusTitle) statusTitle.setAttribute("aria-label", "当前状态：" + humanStatus(view));
+    setText("statusExplanation", humanHint(view));
+    setStatusAnnouncement(view.statusAnnouncement || "");
+
+    // Hero bridge summary
+    const bridge = view.bridge || {};
+    setText("deviceSourceName", /未找到|未选择/.test(String(bridge.sourceName||"")) ? "未选择" : cleanText(bridge.sourceName) || "未选择");
+    setText("deviceSourceMeta", cleanText(bridge.sourceMeta));
+    setText("outputDeviceName", (cleanText(bridge.outputName) || "耳机").replace(/\s*\(.*$/, "").trim() || "耳机");
+    setText("outputDeviceMeta", cleanText(bridge.outputMeta)); setText("detailOutputName", cleanText(bridge.outputName) || "耳机");
+    setText("metricBuffer", bridge.bufferText);
+    setText("metricBytes", bridge.bytesText);
+    setText("metricReconnect", bridge.reconnectText);
+    updateBridgeMeter(bridge, view.detail && view.detail.meter ? view.detail.meter.caption : "");
+
+    // Receiver actions: start and stop are separate buttons, never a
+    // single toggle. view.button.isStop means the receiver is enabled
+    // (the host's legacy field name); button.enabled/busy gate both.
+    const button = view.button || {};
+    const receiving = Boolean(button.isStop);
+    if (receiving) wasReceiving = true;
+    const startLabel = button.busy ? "请稍等…" : wasReceiving && !receiving ? "继续" : "启用";
+    const startButton = $("startButton");
+    if (startButton) {
+      setText("startButtonLabel", receiving ? "继续" : startLabel);
+      startButton.disabled = receiving || button.busy || !button.enabled;
+      startButton.dataset.mode = button.busy ? "busy" : "start";
+      startButton.classList.toggle("is-busy", Boolean(button.busy));
+      startButton.setAttribute("aria-busy", button.busy ? "true" : "false");
+      startButton.setAttribute("aria-label", receiving ? "继续接收" : (button.busy ? "请稍等" : wasReceiving ? "继续接收" : "启用并接收"));
+      setDescription(startButton, "");
+    }
+    const stopButton = $("stopButton");
+    if (stopButton) {
+      stopButton.disabled = !receiving || button.busy || !button.enabled;
+      stopButton.setAttribute("aria-busy", button.busy ? "true" : "false");
+      setDescription(stopButton, "");
+    }
+
+    const bridgeRefresh = $("bridgeRefreshButton");
+    const device = view.device || {};
+    if (bridgeRefresh) {
+      bridgeRefresh.disabled = device.refreshEnabled === false;
+      bridgeRefresh.setAttribute("aria-label", "刷新手机列表");
+      setDescription(bridgeRefresh, "在 Windows 蓝牙设置中配对后，点击刷新手机列表");
+    }
+
+    // Alert
+    const alert = view.alert || {};
+    const alertVisible = Boolean(alert.visible);
+    const alertWrap = $("alertWrap");
+    const alertBar = $("alertBar");
+    if (alertWrap) alertWrap.hidden = !alertVisible;
+    if (alertBar) {
+      alertBar.hidden = !alertVisible;
+      alertBar.dataset.tone = alert.tone || (alert.isError ? "error" : "warning");
+      alertBar.setAttribute("aria-label", alert.accessibleName || "");
+      setDescription(alertBar, alert.description);
+    }
+    setText("alertTitle", cleanText(alert.title));
+    setText("alertBody", cleanText(alert.body));
+    const glyphUse = $("alertGlyphUse");
+    if (glyphUse) glyphUse.setAttribute("href", alert.isError ? "#i-alert-circle" : "#i-alert-triangle");
+    const alertAction = $("alertActionButton");
+    if (alertAction) {
+      const hasAction = alertVisible && Boolean(alert.actionLabel) && Boolean(alert.action);
+      alertAction.hidden = !hasAction;
+      setText("alertActionButton", hasAction ? cleanText(alert.actionLabel) : "");
+      setDescription(alertAction, alert.actionDescription);
+    }
+
+    // Output line and source
+    const output = view.output || {};
+    const outputRow = $("outputRow");
+    if (outputRow) {
+      outputRow.hidden = !output.visible;
+      outputRow.dataset.tone = output.tone || "secondary";
+    }
+    const outputCaption = $("outputCaption");
+    if (outputCaption) outputCaption.textContent = "";
+    setText("outputLine", cleanText(output.line));
+    const outputLine = $("outputLine");
+    if (outputLine) outputLine.setAttribute("aria-label", output.accessibleName || output.line || "");
+
+    applyDevice(device);
+
+    // Details
+    const detail = view.detail || {};
+    const detailCard = $("detailCard");
+    if (detailCard) {
+      detailCard.hidden = !detail.expanded;
+      detailCard.setAttribute("aria-label", detail.regionAccessibleName || "运行详情");
+    }
+    const detailsToggle = $("detailsToggle");
+    if (detailsToggle) {
+      detailsToggle.dataset.expanded = detail.expanded ? "true" : "false";
+      setText("detailsToggleText", detail.headerText);
+      setText("detailsRight", detail.headerRight);
+      detailsToggle.setAttribute("aria-label", detail.headerAccessibleName || "");
+      setDescription(detailsToggle, detail.headerDescription);
+    }
+    setText("deviceCaption", "来源手机");
+    const rows = Array.isArray(detail.rows) ? detail.rows : [];
+    rows.forEach(function (row, index) {
+      if (index >= rowIds.length) return;
+      setText(rowLabelIds[index], row.label);
+      setText(rowIds[index], row.value);
+      const valueNode = $(rowIds[index]);
+      if (!valueNode) return;
+      valueNode.setAttribute("aria-label", row.value || "");
+      if (row.tone === "warn" || row.tone === "error") valueNode.dataset.tone = row.tone;
+      else delete valueNode.dataset.tone;
+    });
+    setText("detailExtra", detail.extra);
+
+    // Inline meter
+    const meter = detail.meter || {};
+    const meterSection = $("meterSection");
+    if (meterSection) meterSection.hidden = !meter.visible;
+    setText("meterCaption", meter.caption);
+    setText("levelText", meter.levelText);
+    setText("meterStats", meter.stats);
+    const levelMeter = $("levelMeter");
+    if (levelMeter) {
+      const level = Math.max(0, Math.min(1, Number(meter.value) || 0));
+      levelMeter.classList.toggle("is-signal", Boolean(meter.signal));
+      levelMeter.setAttribute("aria-valuenow", String(Math.round(level * 100)));
+      levelMeter.setAttribute("aria-valuetext", meter.levelText || "");
+      levelMeter.setAttribute("aria-label", meter.accessibleName || "手机音频电平");
+    }
+    const fill = $("levelMeterFill");
+    if (fill) {
+      const level = Math.max(0, Math.min(1, Number(meter.value) || 0));
+      fill.style.width = (level * 100).toFixed(1) + "%";
+    }
+
+    // Logs
+    const logs = detail.logs || {};
+    setText("logsHeading", logs.heading);
+    const logsButton = $("logsButton");
+    if (logsButton) {
+      setText("logsButton", logs.buttonText);
+      logsButton.setAttribute("aria-label", logs.buttonAccessibleName || logs.buttonText || "");
+      setDescription(logsButton, logs.buttonDescription);
+    }
+    setText("logHint", logs.hint);
+    const logView = $("logView");
+    if (logView) {
+      logView.setAttribute("aria-label", logs.accessibleName || "");
+      setDescription(logView, logs.description);
+      const newText = logs.hasEntries ? logs.text || "" : "";
+      const signature = newText + "\u0000" + (logs.emptyText || "");
+      if (signature !== lastLogsSignature) {
+        lastLogsSignature = signature;
+        renderLogs(logView, newText, logs.emptyText);
+      }
+    }
+
+    // Detail feedback
+    const detailFeedback = view.detailFeedback || {};
+    const detailFeedbackNode = $("detailFeedback");
+    if (detailFeedbackNode) {
+      detailFeedbackNode.hidden = !detailFeedback.visible;
+      setText("detailFeedback", detailFeedback.text);
+    }
+
+    // Settings and footer controls
+    const footer = view.footer || {};
+    applyCheckbox("autoReconnectCheck", "autoReconnectLabel", "autoReconnectDesc", footer.autoReconnect);
+    applyCheckbox("autoConnectCheck", "autoConnectLabel", "autoConnectDesc", footer.autoConnect);
+    applyCheckbox("startWithWindowsCheck", "startWithWindowsLabel", "startWithWindowsDesc", footer.startWithWindows);
+    applyCheckbox("onlineArtworkCheck", "onlineArtworkLabel", "onlineArtworkDesc", footer.onlineArtwork);
+    const footerFeedback = view.footerFeedback || {};
+    const footerFeedbackNode = $("footerFeedback");
+    if (footerFeedbackNode) {
+      footerFeedbackNode.hidden = !footerFeedback.visible;
+      setText("footerFeedbackTitle", cleanText(footerFeedback.title));
+      setText("footerFeedbackDetail", cleanText(footerFeedback.detail));
+    }
+    const hide = footer.hide || {};
+    const hideButton = $("hideButton");
+    if (hideButton) {
+      setText("hideButtonLabel", "隐藏到托盘");
+      hideButton.setAttribute("aria-label", hide.accessibleName || hide.text || "");
+      setDescription(hideButton, hide.description);
+    }
+
+    applyNowPlaying(view.nowPlaying);
+    applyAudio(view.audio);
+    applyOutputDevices(view.outputDevices);
+
+    tryPendingFocus();
+    scheduleRendered();
+  }
+
+  function updateNav() { showPage(currentPage); }
+
+  function onWebMessage(event) {
+    let message = event ? event.data : null;
+    if (typeof message === "string") {
+      try {
+        message = JSON.parse(message);
+      } catch (error) {
+        return;
+      }
+    }
+    if (!message || typeof message !== "object") return;
+    try {
+      if (message.type === "view") {
+        applyView(message.state);
+      } else if (message.type === "focus") {
+        pendingFocus = message.target || null;
+        tryPendingFocus();
+      }
+    } catch (error) {
+      reportJsError(error, "message:" + (message.type || "unknown"));
+    }
+  }
+
+
+  function init() {
+    
+    applyContrastMode();
+    applyThemeVisual();
+    watchMedia(darkQuery, onSystemThemeChanged);
+    watchMedia(contrastQuery, applyContrastMode);
+    watchMedia(forcedColorsQuery, applyContrastMode);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) stopLevelCurve();
+      else startLevelCurve();
+    });
+    watchMedia(reducedMotionQuery, function () {
+      stopLevelCurve();
+      drawLevelCurve(performance.now());
+      startLevelCurve();
+    });
+
+    const readOnly = $("deviceReadOnly");
+    if (readOnly) readOnly.setAttribute("role", "group");
+
+    const startButton = $("startButton");
+    if (startButton) {
+      startButton.addEventListener("click", function () {
+        if (!state) return;
+        post({ type: "action", action: "start" });
+      });
+    }
+    const stopButton = $("stopButton");
+    if (stopButton) {
+      stopButton.addEventListener("click", function () {
+        if (!state) return;
+        post({ type: "action", action: "stop" });
+      });
+    }
+    const prevTrackButton = $("prevTrackButton");
+    if (prevTrackButton) prevTrackButton.addEventListener("click", function () { post({ type: "previousTrack" }); });
+    const nextTrackButton = $("nextTrackButton");
+    if (nextTrackButton) nextTrackButton.addEventListener("click", function () { post({ type: "nextTrack" }); });
+    const playPauseButton = $("playPauseButton");
+    if (playPauseButton) playPauseButton.addEventListener("click", function () { post({ type: "playPause" }); });
+
+    // Progress-bar drag (pointer capture so fast drags stay tracked).
+    // Unknown duration / no skip support: canSeek is false and the bar
+    // stays a read-only display.
+    const npBar = $("nowPlayingProgress");
+    if (npBar) {
+      const seekTargetFromEvent = function (event) {
+        const rect = npBar.getBoundingClientRect();
+        if (!rect.width || !isFinite(npClock.duration) || npClock.duration <= 0) return NaN;
+        const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+        return ratio * npClock.duration;
+      };
+      npBar.addEventListener("pointerdown", function (event) {
+        if (!npClock.canSeek || event.button !== 0) return;
+        const target = seekTargetFromEvent(event);
+        if (!isFinite(target)) return;
+        npSeek.dragging = true;
+        npSeek.target = target;
+        try { npBar.setPointerCapture(event.pointerId); } catch (error) { /* capture is best-effort */ }
+        renderNpProgress();
+        event.preventDefault();
+      });
+      npBar.addEventListener("pointermove", function (event) {
+        if (!npSeek.dragging) return;
+        const target = seekTargetFromEvent(event);
+        if (!isFinite(target)) return;
+        npSeek.target = target;
+        renderNpProgress();
+      });
+      const finishSeek = function (commit) {
+        if (!npSeek.dragging) return;
+        const target = npSeek.target;
+        npSeek.dragging = false;
+        npSeek.target = NaN;
+        if (commit && isFinite(target)) {
+          // Optimistic position + hold: host pushes still show the old
+          // position until the skip loop lands.
+          npClock.baseElapsed = target;
+          npClock.baseAt = performance.now();
+          npSeek.holdUntil = performance.now() + 6000;
+          post({ type: "seekTo", seconds: Math.round(target * 10) / 10 });
+        }
+        renderNpProgress();
+      };
+      npBar.addEventListener("pointerup", function () { finishSeek(true); });
+      npBar.addEventListener("pointercancel", function () { finishSeek(false); });
+      npBar.addEventListener("keydown", function (event) {
+        if (!npClock.canSeek) return;
+        const step = event.key === "ArrowRight" ? 15 : event.key === "ArrowLeft" ? -15 : 0;
+        if (!step || !isFinite(npClock.baseElapsed)) return;
+        const nowMs = performance.now();
+        const current = npClock.baseElapsed + (npClock.playing ? (nowMs - npClock.baseAt) / 1000 : 0);
+        const target = Math.max(0, Math.min(npClock.duration, current + step));
+        npClock.baseElapsed = target;
+        npClock.baseAt = nowMs;
+        npSeek.holdUntil = nowMs + 6000;
+        post({ type: "seekTo", seconds: Math.round(target * 10) / 10 });
+        renderNpProgress();
+        event.preventDefault();
+      });
+    }
+
+    const bridgeRefresh = $("bridgeRefreshButton");
+    if (bridgeRefresh) {
+      bridgeRefresh.addEventListener("click", function () {
+        post({ type: "refresh" });
+      });
+    }
+
+    const refreshButton = $("refreshButton");
+    if (refreshButton) {
+      refreshButton.addEventListener("click", function () {
+        post({ type: "refresh" });
+      });
+    }
+
+    const detailsToggle = $("detailsToggle");
+    if (detailsToggle) {
+      detailsToggle.addEventListener("click", function () {
+        post({ type: "toggleDetails" });
+      });
+    }
+
+    const logsButton = $("logsButton");
+    if (logsButton) {
+      logsButton.addEventListener("click", function () {
+        post({ type: "openLogs" });
+      });
+    }
+
+    const alertAction = $("alertActionButton");
+    if (alertAction) {
+      alertAction.addEventListener("click", function () {
+        if (!state || !state.alert || !state.alert.visible || !state.alert.action) return;
+        post({ type: "alertAction", action: state.alert.action });
+      });
+    }
+
+    const hideButton = $("hideButton");
+    if (hideButton) {
+      hideButton.addEventListener("click", function () {
+        post({ type: "hide" });
+      });
+    }
+
+    const select = $("deviceCombo");
+    if (select) {
+      select.addEventListener("change", function () {
+        post({ type: "selectDevice", address: select.value });
+      });
+    }
+
+    const bufferDecrease = $("bufferDecrease");
+    if (bufferDecrease) {
+      bufferDecrease.addEventListener("click", function () {
+        post({ type: "buffer", delta: -20 });
+      });
+    }
+
+    const bufferIncrease = $("bufferIncrease");
+    if (bufferIncrease) {
+      bufferIncrease.addEventListener("click", function () {
+        post({ type: "buffer", delta: 20 });
+      });
+    }
+
+    const qualitySelect = $("qualitySelect");
+    if (qualitySelect) {
+      qualitySelect.addEventListener("change", function () {
+        post({ type: "quality", value: qualitySelect.value });
+      });
+    }
+
+    const outputSearch = $("outputDeviceSearch");
+    if (outputSearch) {
+      outputSearch.addEventListener("input", function () {
+        outputQuery = outputSearch.value || "";
+        if (state && state.outputDevices) renderOutputDevices(state.outputDevices);
+      });
+    }
+
+    const outputCurrent = $("outputDeviceCurrent");
+    if (outputCurrent) {
+      outputCurrent.addEventListener("click", function () {
+        setOutputExpanded(!outputExpanded);
+        if (state && state.outputDevices) updateOutputCurrent(
+          (state.outputDevices.devices || []).filter(function (d) { return d.isDefault; })[0] ||
+          (state.outputDevices.devices || [])[0] || null,
+          (state.outputDevices.devices || []).length, state.outputDevices.enabled);
+      });
+      outputCurrent.addEventListener("keydown", function (event) {
+        if (event.key === "Escape" && outputExpanded) { setOutputExpanded(false); }
+      });
+    }
+
+    const outputList = $("outputDeviceList");
+    if (outputList) {
+      outputList.addEventListener("change", function (event) {
+        const target = event.target;
+        if (!target || target.name !== "outputDevice" || !target.checked) return;
+        post({ type: "selectOutput", id: target.value });
+        // Optimistic: show the picked device at once; the host push confirms or corrects it.
+        if (state && state.outputDevices && Array.isArray(state.outputDevices.devices)) {
+          const picked = state.outputDevices.devices.filter(function (d) {
+            return String(d.id == null ? "" : d.id) === target.value;
+          })[0];
+          if (picked) updateOutputCurrent(picked, state.outputDevices.devices.length, state.outputDevices.enabled);
+        }
+        setOutputExpanded(false);
+        const toggle = $("outputDeviceCurrent");
+        if (toggle) toggle.focus();
+      });
+      outputList.addEventListener("keydown", function (event) {
+        if (event.key === "Escape" && outputExpanded) {
+          setOutputExpanded(false);
+          const toggle = $("outputDeviceCurrent");
+          if (toggle) toggle.focus();
+        }
+      });
+    }
+
+    document.querySelectorAll(".theme-option").forEach(function (button) {
+      button.addEventListener("click", function () {
+        setThemePreference(button.dataset.pref);
+      });
+    });
+
+    const checkboxNames = [
+      ["autoReconnectCheck", "autoreconnect"],
+      ["autoConnectCheck", "autoconnect"],
+      ["startWithWindowsCheck", "startwithwindows"],
+      ["onlineArtworkCheck", "onlineartwork"],
+    ];
+    checkboxNames.forEach(function (entry) {
+      const input = $(entry[0]);
+      if (!input) return;
+      input.addEventListener("change", function () {
+        post({ type: "checkbox", name: entry[1], checked: Boolean(input.checked) });
+      });
+    });
+
+    const logView = $("logView");
+    if (logView) {
+      logView.addEventListener("keydown", function (event) {
+        if ((event.ctrlKey || event.metaKey) && (event.key === "c" || event.key === "C")) {
+          event.preventDefault();
+          copyLogs();
+          return;
+        }
+        const lineStep = 22;
+        const pageStep = Math.max(40, logView.clientHeight - 40);
+        switch (event.key) {
+          case "ArrowDown":
+            logView.scrollTop += lineStep;
+            event.preventDefault();
+            break;
+          case "ArrowUp":
+            logView.scrollTop -= lineStep;
+            event.preventDefault();
+            break;
+          case "PageDown":
+            logView.scrollTop += pageStep;
+            event.preventDefault();
+            break;
+          case "PageUp":
+            logView.scrollTop -= pageStep;
+            event.preventDefault();
+            break;
+          case "Home":
+            logView.scrollTop = 0;
+            event.preventDefault();
+            break;
+          case "End":
+            logView.scrollTop = logView.scrollHeight;
+            event.preventDefault();
+            break;
+          default:
+            break;
+        }
+      });
+    }
+
+    document.querySelectorAll(".primary-nav a, .brand").forEach(function (link) {
+      link.addEventListener("click", function (event) {
+        event.preventDefault();
+        showPage(link.dataset.nav || "receiver");
+      });
+    });
+    showPage("receiver");
+
+    if (webview) webview.addEventListener("message", onWebMessage);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(function () { scheduleRendered(); }, function () { });
+    }
+
+    post({
+      type: "ready",
+      dpr: window.devicePixelRatio || 1,
+      fonts: probeFonts(),
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      systemTheme: systemTheme(),
+      reducedMotion: Boolean(reducedMotionQuery && reducedMotionQuery.matches),
+    });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+
+  // Read-only hook for diagnostics/tests; it never changes app state.
+  window.__phoneaudio = {
+    getState: function () {
+      return state;
+    },
+  };
+})();
+
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+<svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <symbol id="i-auto" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20.2 14.8A8.7 8.7 0 0 1 9.2 3.8 8.7 8.7 0 1 0 20.2 14.8Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-tray" viewBox="0 0 24 24">
+      <path d="M4 13.5v4A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5v-4M4 13.5h4.6l1.5 2.2h3.8l1.5-2.2H20M12 4v7.5M8.8 8.3 12 11.5l3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24">
+      <path d="m5.5 9 6.5 6.5L18.5 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24">
+      <path d="M4.5 12h14M12.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M8.5 5.4v13.2L19 12 8.5 5.4Z" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24">
+      <rect x="6" y="6" width="12" height="12" rx="2.6" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24">
+      <rect x="6.5" y="5" width="4" height="14" rx="1.4" fill="currentColor" stroke="none"/>
+      <rect x="13.5" y="5" width="4" height="14" rx="1.4" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M20 11.2A8.2 8.2 0 0 0 5.6 6.7L4 8.5M4 12.8a8.2 8.2 0 0 0 14.4 4.5l1.6-1.8M4 4.5v4h4M20 19.5v-4h-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24">
+      <rect x="7" y="2.5" width="10" height="19" rx="2.7" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <path d="M10.4 5.3h3.2M11 18.4h2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24">
+      <path d="M4 9.4v5.2h3.6L13 18.6V5.4L7.6 9.4H4Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>
+      <path d="M16.2 9.2a4 4 0 0 1 0 5.6M18.8 6.6a8 8 0 0 1 0 10.8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-waveform" viewBox="0 0 24 24">
+      <path d="M4 10.2v3.6M8 6.8v10.4M12 3.8v16.4M16 6.8v10.4M20 10.2v3.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-alert-triangle" viewBox="0 0 24 24">
+      <path d="M12 3.4 21.6 20H2.4L12 3.4Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>
+      <path d="M12 9v5M12 17.2h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-alert-circle" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="8.8" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <path d="M12 7.4v5.7M12 16.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24">
+      <rect x="5" y="10.5" width="14" height="10" rx="2.8" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5M12 14.4v2.4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-headphones" viewBox="0 0 24 24">
+      <path d="M4.2 14.2v-2a7.8 7.8 0 0 1 15.6 0v2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+      <rect x="3" y="13.7" width="4.3" height="6.4" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <rect x="16.7" y="13.7" width="4.3" height="6.4" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.75"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="m4.8 12.6 4.7 4.7L19.4 7.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-tune" viewBox="0 0 24 24">
+      <path d="M4 7h9M17 7h3M4 17h3M11 17h9" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+      <circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <circle cx="9" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.75"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.75"/>
+      <path d="m15.6 15.6 4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24">
+      <path d="M6 12h12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24">
+      <path d="M12 6v12M6 12h12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+  <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V6l10-2v11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.8" fill="currentColor"/><circle cx="16.5" cy="15" r="2.8" fill="currentColor"/></symbol>
+<symbol id="i-prev" viewBox="0 0 24 24"><path d="M6 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12 19 5.5Z" fill="currentColor"/></symbol>
+<symbol id="i-next" viewBox="0 0 24 24"><path d="M18 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M5 5.5v13L14.5 12 5 5.5Z" fill="currentColor"/></symbol></svg>
+<aside class="sidebar">
+<a class="brand" href="#receiver" aria-label="PhoneAudio 接收"><img class="brand-mark" id="brandIcon" alt="" aria-hidden="true"><span class="brand-name" id="brandName">Phone<span class="brand-audio">Audio</span></span><span class="brand-sub" id="brandSub" hidden></span></a>
+<nav class="primary-nav" id="primaryNav" aria-label="主导航">
+<a href="#receiver" data-nav="receiver" class="is-active">接收</a><a href="#settings" data-nav="settings">设置</a></nav>
+<div class="side-foot">
+<div class="theme-switch" role="group" aria-label="外观">
+<button type="button" class="theme-option" id="themeAuto" data-pref="auto" aria-pressed="false" title="跟随系统"><svg class="icon icon-sm"><use href="#i-auto"></use></svg><span class="theme-label">自动</span></button>
+<button type="button" class="theme-option" id="themeLight" data-pref="light" aria-pressed="false" title="浅色"><svg class="icon icon-sm"><use href="#i-sun"></use></svg><span class="theme-label">浅色</span></button>
+<button type="button" class="theme-option" id="themeDark" data-pref="dark" aria-pressed="false" title="深色"><svg class="icon icon-sm"><use href="#i-moon"></use></svg><span class="theme-label">深色</span></button></div>
+<button type="button" class="btn btn-secondary btn-sm" id="hideButton" title="隐藏到托盘，声音继续"><svg class="icon icon-sm"><use href="#i-tray"></use></svg><span id="hideButtonLabel">隐藏到托盘</span></button>
+</div></aside>
+<main id="main" tabindex="-1">
+<div id="alertWrap" hidden><section class="alert-banner" id="alertBar" role="alert" hidden><span class="alert-glyph"><svg class="icon" id="alertGlyphIcon"><use id="alertGlyphUse" href="#i-alert-triangle"></use></svg></span><div class="alert-copy"><p class="alert-title" id="alertTitle"></p><p class="alert-body" id="alertBody"></p></div><button type="button" class="btn btn-secondary btn-sm" id="alertActionButton" hidden></button></section></div>
+
+<section class="page is-active" id="receiver" aria-labelledby="heroTitle">
+<div class="card status-card" id="statusCard">
+<div class="receiver-head">
+<div class="receiver-title">
+<h1 class="sr-only" id="heroTitle">接收</h1>
+<div class="receiver-source-row">
+<p class="sub source-line">来源手机：<span id="deviceSourceName">未选择</span></p>
+<span class="status-pill" id="statusPill" data-state="neutral"><span class="status-dot" id="statusDot"></span><span id="statusTitle">还没连接</span></span>
+</div>
+<p class="sub status-explanation" id="statusExplanation"></p>
+</div>
+<div class="receiver-actions" role="group" aria-label="接收控制">
+<button type="button" class="receiver-action receiver-action-start start-button" id="startButton" data-mode="start" disabled aria-busy="false" aria-label="启用并接收"><span class="start-icon start-icon-play"><svg class="icon"><use href="#i-play"></use></svg></span><span class="start-icon start-icon-busy spinner"></span><span class="start-label" id="startButtonLabel">启用</span></button>
+<button type="button" class="receiver-action receiver-action-stop" id="stopButton" disabled aria-label="停止接收"><span class="start-icon-stop"><svg class="icon"><use href="#i-stop"></use></svg></span><span class="start-label" id="stopButtonLabel">停止</span></button>
+<button type="button" class="receiver-action receiver-action-refresh" id="bridgeRefreshButton" aria-label="刷新手机列表" title="在 Windows 蓝牙设置中配对后，点击刷新手机列表"><svg class="icon"><use href="#i-refresh"></use></svg><span>刷新</span></button>
+</div>
+</div>
+<section class="now-playing" aria-labelledby="nowPlayingHeading">
+<div class="np-cover"><img id="nowPlayingCover" alt="" hidden><div class="np-cover-placeholder" id="nowPlayingCoverPlaceholder" aria-hidden="true"><svg class="icon np-note"><use href="#i-music"></use></svg></div></div>
+<div class="np-main">
+<p class="np-label sr-only" id="nowPlayingHeading">播放信息</p>
+<p class="np-title" id="nowPlayingTitle">暂无播放信息</p>
+<p class="np-artist" id="nowPlayingArtist"></p>
+<div class="np-progress" id="nowPlayingProgress" role="progressbar" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="拖动调整播放进度"><div class="np-progress-fill" id="nowPlayingProgressFill"></div><div class="np-progress-thumb" id="nowPlayingProgressThumb" aria-hidden="true"></div></div>
+<div class="np-times"><span id="nowPlayingElapsed">--:--</span><span id="nowPlayingDuration">--:--</span></div>
+<div class="curve-wrap" id="bridgeMeter" aria-hidden="true"><canvas id="levelCurve" width="900" height="160"></canvas><span class="sr-only" id="bridgeLevelText"></span></div>
+</div>
+</section>
+<div class="transport" role="group" aria-label="歌曲播放控制">
+<button type="button" class="transport-btn" id="prevTrackButton" disabled title="上一首" aria-label="上一首"><svg class="icon"><use href="#i-prev"></use></svg></button>
+<button type="button" class="transport-main play-pause-button" id="playPauseButton" data-playing="false" disabled title="播放/暂停" aria-label="播放"><span class="pp-icon pp-icon-play"><svg class="icon"><use href="#i-play"></use></svg></span><span class="pp-icon pp-icon-pause"><svg class="icon"><use href="#i-pause"></use></svg></span><span class="start-label" id="playPauseButtonLabel">播放/暂停</span></button>
+<button type="button" class="transport-btn" id="nextTrackButton" disabled title="下一首" aria-label="下一首"><svg class="icon"><use href="#i-next"></use></svg></button>
+</div>
+<p class="transport-note" id="transportNote">播放控制（AMS）连接中…</p>
+<div class="receiver-actions-spacer" aria-hidden="true"></div>
+<section class="receiver-output" aria-labelledby="outputDevicesHeading">
+<div class="settings-block-head"><div><h3 id="outputDevicesHeading">输出设备</h3><p id="outputDevicesDescription"></p></div><span id="outputDevicesCount"></span></div>
+<button type="button" class="output-current" id="outputDeviceCurrent" aria-expanded="false" aria-controls="outputDeviceList" aria-label="输出设备，点按展开选择">
+<span class="output-current-icon" aria-hidden="true"><svg class="icon"><use id="outputCurrentIconUse" href="#i-headphones"></use></svg></span>
+<span class="output-current-copy"><span class="output-current-name" id="outputCurrentName">正在找设备…</span><span class="output-current-meta" id="outputCurrentMeta"></span></span>
+<span class="output-current-count" id="outputCurrentCount"></span>
+<span class="output-current-chevron" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg></span>
+</button>
+<div class="output-device-list" id="outputDeviceList" role="radiogroup" aria-labelledby="outputDevicesHeading" hidden></div>
+<p class="output-empty" id="outputDeviceEmpty" hidden></p>
+<p class="output-error" id="outputDevicesError" role="alert" hidden></p>
+<p class="output-feedback" id="outputDevicesFeedback" role="status" hidden></p>
+</section>
+</div>
+</section>
+
+<section class="page" id="settings" aria-labelledby="settingsHeading">
+<div class="page-inner">
+<header class="page-head"><h2 id="settingsHeading">设置</h2></header>
+<div class="card simple-card settings-card">
+<div class="phone-row">
+<div><h3 id="deviceCaption">来源手机</h3></div>
+<div class="source-field">
+<div class="select-wrap" id="deviceSelectWrap"><select class="combo" id="deviceCombo" aria-label="选择手机"></select><span class="select-chevron" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg></span></div>
+<div class="source-readonly" id="deviceReadOnly">正在找手机…</div>
+<button type="button" class="btn btn-secondary btn-sm" id="refreshButton" title="在 Windows 蓝牙设置中配对后，点击刷新">刷新</button>
+</div></div>
+<section class="settings-block" aria-labelledby="audioSettingsHeading">
+<div class="settings-block-head"><div><h3 id="audioSettingsHeading">听感</h3><p id="qualityDescription"></p></div></div>
+<span class="sr-only" id="qualityLabel">听感</span><span class="sr-only" id="audioKicker"></span>
+<div class="segments" id="qualitySegments" role="group" aria-label="听感" title="低延迟：声音延迟更小 · 均衡：延迟与稳定性兼顾 · 更稳定：减少断续，延迟略大"></div>
+</section>
+<div class="switch-list">
+<div class="switch-row"><div class="switch-copy"><label class="switch-title" id="autoReconnectLabel" for="autoReconnectCheck">断开后自动重新连接</label><p class="switch-desc" id="autoReconnectDesc"></p></div><input class="switch-input" type="checkbox" id="autoReconnectCheck"></div>
+<div class="switch-row"><div class="switch-copy"><label class="switch-title" id="autoConnectLabel" for="autoConnectCheck">打开应用时自动连接</label><p class="switch-desc" id="autoConnectDesc"></p></div><input class="switch-input" type="checkbox" id="autoConnectCheck"></div>
+<div class="switch-row"><div class="switch-copy"><label class="switch-title" id="startWithWindowsLabel" for="startWithWindowsCheck">开机时自动打开</label><p class="switch-desc" id="startWithWindowsDesc"></p></div><input class="switch-input" type="checkbox" id="startWithWindowsCheck"></div>
+<div class="switch-row"><div class="switch-copy"><label class="switch-title" id="onlineArtworkLabel" for="onlineArtworkCheck">联网获取封面</label><p class="switch-desc" id="onlineArtworkDesc"></p></div><input class="switch-input" type="checkbox" id="onlineArtworkCheck" checked title="切歌时把艺人、专辑和歌名发给 Apple iTunes 查询封面图，图片缓存在本机；关闭后只显示默认占位图"></div>
+</div>
+<p class="footer-feedback" id="footerFeedback" role="status" hidden><strong id="footerFeedbackTitle"></strong><span id="footerFeedbackDetail"></span></p>
+</div>
+</div>
+</section>
+
+<div class="tech-hidden" aria-hidden="true">
+<span id="outputDeviceName"></span><span id="deviceSourceMeta"></span><span id="outputDeviceMeta"></span><span id="metricBuffer"></span><span id="detailStatusText"></span><span id="detailOutputName"></span><span id="outputCaption"></span><span id="outputLine"></span><p id="outputRow"></p><span id="metricBytes"></span><span id="metricReconnect"></span>
+<button type="button" id="detailsToggle" tabindex="-1"><span id="detailsChevron"></span><span id="detailsToggleText"></span><span id="detailsRight"></span></button>
+<div id="detailCard"><dl id="detailRows">
+<div><dt id="detailLabel0"></dt><dd id="statusValue0"></dd></div>
+<div><dt id="detailLabel1"></dt><dd id="statusValue1"></dd></div>
+<div><dt id="detailLabel2"></dt><dd id="statusValue2"></dd></div>
+<div><dt id="detailLabel3"></dt><dd id="statusValue3"></dd></div>
+<div><dt id="detailLabel4"></dt><dd id="outputValue"></dd></div>
+<div><dt id="detailLabel5"></dt><dd id="statusValue5"></dd></div></dl>
+<p id="detailExtra"></p>
+<section id="meterSection"><h3 id="meterCaption"></h3><span id="levelText"></span><div id="levelMeter"><div id="levelMeterFill"></div></div><p id="meterStats"></p></section>
+<p id="detailFeedback" hidden></p>
+<div id="events"><h3 id="logsHeading"></h3><span id="logsCount"></span><div id="logView" tabindex="-1"></div><button type="button" id="logsButton" tabindex="-1"></button><p id="logHint"></p><span id="copyStatus"></span></div>
+</div>
+<span id="bufferLabel"></span><p id="bufferDescription"></p>
+<button type="button" id="bufferDecrease" tabindex="-1"></button><span id="bufferValue"></span><button type="button" id="bufferIncrease" tabindex="-1"></button>
+<select id="qualitySelect" tabindex="-1" aria-hidden="true"></select><p id="audioNote"></p>
+<label id="outputSearchLabel" for="outputDeviceSearch"></label><input id="outputDeviceSearch" type="search" tabindex="-1">
+<img id="aboutIcon" alt="" aria-hidden="true"><h3 id="aboutHeading"></h3>
+</div>
+</main>
+<div class="sr-only" id="statusAnnouncer" role="status" aria-live="polite" aria-atomic="true"></div>
+</body></html>

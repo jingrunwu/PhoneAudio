@@ -1,998 +1,1475 @@
 using System.Diagnostics;
-using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.Text.Json;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
 
 namespace Linked;
 
+/// <summary>
+/// Production PhoneAudio window: a native WinForms host (tray icon, startup entry, settings,
+/// shutdown) that renders the whole interface with the local WebView2 HTML shell in Web\.
+/// All state mapping, strings and actions stay in the host; the page only renders the view
+/// model and posts user intents back. See analysis/ui-contract.md for the protocol.
+/// </summary>
 public sealed class MainForm : Form
 {
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+    private const string VirtualHost = "phoneaudio.local";
+    private const string VirtualHostOrigin = "https://phoneaudio.local/";
+    private const int ShellReadyTimeoutMs = 20000;
+    private const string ShellUrl = VirtualHostOrigin + "index.html";
 
-    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
-    private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
-
-    private static readonly Color HeaderBack = UiTheme.HeaderBack;
-    private static readonly Color PageBack = UiTheme.PageBack;
-    private static readonly Color CardBack = UiTheme.CardBack;
-    private static readonly Color BorderColor = UiTheme.Border;
-    private static readonly Color TextDark = UiTheme.Text;
-    private static readonly Color TextMuted = UiTheme.Muted;
-    private static readonly Color Accent = UiTheme.Accent;
-    private static readonly Color AccentHover = UiTheme.AccentHover;
-    private static readonly Color AccentDown = UiTheme.AccentDown;
-    private static readonly Color Danger = UiTheme.Danger;
-    private static readonly Color DangerHover = UiTheme.DangerHover;
-    private static readonly Color DangerText = UiTheme.DangerText;
-    private static readonly Color WarningBack = UiTheme.WarningBack;
-    private static readonly Color WarningFore = UiTheme.WarningFore;
+    private static readonly JsonSerializerOptions JsJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
 
     private readonly AppLog _log;
     private readonly ReceiverEngine _engine;
     private readonly AppSettings _settings;
-
-    private readonly ComboBox _deviceCombo = new();
-    private readonly Button _refreshButton;
-    private readonly Button _startButton;
-    private readonly Label _pairingValue = new();
-    private readonly Label _sinkValue = new();
-    private readonly Label _connectionValue = new();
-    private readonly Label _streamingValue = new();
-    private readonly Label _outputCaption = new();
-    private readonly Label _outputValue = new();
-    private readonly Label _captureValue = new();
-    private readonly Label _errorLabel = new();
-    private readonly Panel _warningPanel = new();
-    private readonly Label _warningLabel = new();
-    private readonly Button _soundButton;
-    private readonly LevelMeter _levelMeter = new();
-    private readonly Label _levelText = new();
-    private readonly Label _statsLabel = new();
-    private readonly TextBox _logBox = new();
-    private readonly CheckBox _autoReconnectCheck = new();
-    private readonly CheckBox _autoConnectCheck = new();
-    private readonly CheckBox _startWithWindowsCheck = new();
-    private readonly Button _logsButton;
-    private readonly Button _hideButton;
-
+    private readonly AmsClient _ams;
+    private readonly ArtworkLookup _artwork;
     private readonly System.Windows.Forms.Timer _timer;
-    private NotifyIcon _trayIcon;
-    private ContextMenuStrip _trayMenu;
-    private ToolStripMenuItem _trayToggleItem;
+    private readonly System.Windows.Forms.Timer _shellTimeoutTimer;
+    private readonly Stopwatch _uptime = Stopwatch.StartNew();
+    private readonly Font _fallbackFont = new("Microsoft YaHei UI", 10.5F, FontStyle.Regular);
 
-    private List<PhoneDevice> _devices = new();
-    private string _scanMessage;
-    private string _lastLogText = "";
-    private bool _loadingDevices;
-    private bool _populatingDevices;
-    private bool _initializing = true;
+    // ---- WebView2 shell host
+    private WebView2 _webView;
+    private Label _fallbackLabel;
+    private CoreWebView2 _core;
+    private bool _webInitStarted;
+    private bool _webInitFailed;
+    private bool _jsReady;
+    private int _rendererReloads;
+    private bool _postFailureLogged;
+    private string _webRoot = "";
+    private string _userDataFolder = "";
+    private string _pendingFocus;
+    private string _lastSignature;
+    private long _rev;
+    private string _lastRenderedKey;
+
+    // ---- view model / host-owned view context
+    private readonly UiLocalContext _ctx = new();
+    private readonly ViewModelContext _viewCtx = new();
+    private ReceiverStatus _model;
+    private string _themePreference = HostTheme.Auto;
+    private string _themeResolved = HostTheme.Light;
+    private FooterFeedbackView _footerFeedback = new() { Visible = false, Title = "", Detail = "" };
+    private DetailFeedbackView _detailFeedback = new() { Visible = false, Text = "" };
+    private string _logsText = "";
+    private int _logCount;
+    private DateTime _lastLogReadUtc = DateTime.MinValue;
+    private string _iconDataUri;
+
+    // ---- behavioural state (same facts the old custom-drawn window kept)
     private bool _reallyExit;
     private bool _trayHintShown;
     private bool _autoConnectAttempted;
-    private int _tickCount;
+    private bool _everStarted;
+    private bool _connectedSinceStart;
+    private bool _userStopped;
+    private bool _lastEnabled;
+    private bool _initialFocusApplied;
+    private bool _userActed;
+    private bool _loadingDevices;
+    private bool _inTick;
+    private bool _closing;
+    private bool _expanded = true; // details default expanded in the new shell
+    private bool _initialBoundsApplied;
+    private bool _lastTrayAttention;
+    private List<PhoneDevice> _devices = new();
+    private List<OutputEndpointInfo> _outputDevices = new();
+    private string _outputDevicesError = "";
+    private string _outputFeedback = "";
+    private DateTime _lastOutputRefreshUtc = DateTime.MinValue;
+
+    // ---- tray
+    private NotifyIcon _trayIcon;
+    private ContextMenuStrip _trayMenu;
+    private ToolStripMenuItem _trayStatusItem;
+    private ToolStripMenuItem _trayToggleItem;
+    private ToolStripMenuItem _trayShowItem;
+    private ToolStripMenuItem _trayOpenLogItem;
+    private ToolStripMenuItem _trayExitItem;
+    private TrayMenuRenderer _trayRenderer;
+    private string _trayStateSignature;
+
+    // ---- online artwork state (see ArtworkLookup)
+    private string _npTrackKey;
+    private DateTime _npTrackSinceUtc = DateTime.MinValue;
+    private string _artworkAlbumKey;
+    private string _artworkDataUri;
+    private string _artworkInFlightAlbumKey;
+    private string _artworkAttemptedAlbumKey;
+    private DateTime _artworkAttemptedUtc = DateTime.MinValue;
 
     public MainForm(AppLog log, ReceiverEngine engine, AppSettings settings)
     {
-        _log = log;
-        _engine = engine;
-        _settings = settings;
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _ams = new AmsClient(_log);
+        _artwork = new ArtworkLookup(_log);
 
-        Text = "PhoneAudio — iPhone 音频接收";
-        ClientSize = new Size(760, 660);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
+        _themePreference = HostTheme.Normalize(_settings.ThemePreference);
+        _settings.ThemePreference = _themePreference;
+        _themeResolved = HostTheme.Resolve(_themePreference);
+
+        Text = ViewModelBuilder.AppTitle;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
         MinimizeBox = true;
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = PageBack;
-        ForeColor = TextDark;
-        Font = new Font("Microsoft YaHei UI", 9F);
-        AutoScaleMode = AutoScaleMode.Dpi;
-        AutoScaleDimensions = new SizeF(96F, 96F);
-        Icon = SystemIcons.Application;
+        AutoScaleMode = AutoScaleMode.None;
+        Icon = UiIcons.App;
+        DoubleBuffered = true;
+        SetStyle(ControlStyles.ResizeRedraw, true);
 
-        _refreshButton = MakeButton("刷新", primary: false);
-        _startButton = MakeButton("启用并接收", primary: true);
-        _soundButton = MakeButton("声音设置", primary: false);
-        _soundButton.Font = new Font("Microsoft YaHei UI", 8.5F);
-        _logsButton = MakeButton("打开日志", primary: false);
-        _hideButton = MakeButton("隐藏到托盘", primary: false);
+        // Placeholder bounds until OnLoad computes the DPI-aware size clamped to the work area.
+        ClientSize = new Size(1180, 820);
+        MinimumSize = new Size(720, 600);
 
-        BuildUi();
+        ApplyHostPalette();
+        BuildWebShellHost();
         BuildTray();
 
         _timer = new System.Windows.Forms.Timer { Interval = 200 };
-        _timer.Tick += (_, _) => UpdateUi();
-        Shown += async (_, _) =>
-        {
-            UpdateUi();
-            _timer.Start();
-            await RefreshDevicesAsync(autoConnect: true);
-        };
+        _timer.Tick += (_, _) => OnTick();
+        _shellTimeoutTimer = new System.Windows.Forms.Timer { Interval = ShellReadyTimeoutMs };
+        _shellTimeoutTimer.Tick += (_, _) => OnShellTimeout();
+
+        HandleCreated += (_, _) => ApplyHostPalette();
+        DpiChanged += (_, e) => OnDpiChanged();
+        Shown += OnShown;
         FormClosing += OnFormClosing;
-        FormClosed += (_, _) =>
-        {
-            _timer.Stop();
-            _timer.Dispose();
-            try { _trayIcon.Visible = false; } catch { }
-            _trayIcon.Dispose();
-            _trayMenu.Dispose();
-        };
-
-        _initializing = false;
+        FormClosed += OnFormClosed;
     }
 
-    protected override void OnHandleCreated(EventArgs e)
+    protected override void OnLoad(EventArgs e)
     {
-        base.OnHandleCreated(e);
+        base.OnLoad(e);
+        ApplyInitialBounds();
+    }
+
+    // =====================================================================
+    //  Window sizing (DPI aware, clamped to the work area)
+    // =====================================================================
+
+    private void ApplyInitialBounds()
+    {
+        if (_initialBoundsApplied) return;
+        _initialBoundsApplied = true;
         try
         {
-            int enabled = 1;
-            if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
-            {
-                DwmSetWindowAttribute(Handle, 19, ref enabled, sizeof(int));
-            }
+            float scale = Math.Max(1f, DeviceDpi / 96f);
+            int defClientW = (int)Math.Round(1180 * scale);
+            int defClientH = (int)Math.Round(820 * scale);
+            int minClientW = (int)Math.Round(720 * scale);
+            int minClientH = (int)Math.Round(600 * scale);
+            Rectangle wa = Screen.FromHandle(IsHandleCreated ? Handle : IntPtr.Zero).WorkingArea;
+            Size defOuter = SizeFromClientSize(new Size(defClientW, defClientH));
+            Size minOuter = SizeFromClientSize(new Size(minClientW, minClientH));
+            int minW = Math.Min(minOuter.Width, wa.Width);
+            int minH = Math.Min(minOuter.Height, wa.Height);
+            MinimumSize = new Size(minW, minH);
+            int w = Math.Clamp(defOuter.Width, minW, wa.Width);
+            int h = Math.Clamp(defOuter.Height, minH, wa.Height);
+            Bounds = new Rectangle(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("ui-shell-window", "Could not apply the preferred window bounds", new { error = ex.Message });
+            try { ClientSize = new Size(1180, 820); MinimumSize = new Size(720, 600); } catch { }
+        }
+    }
+
+    private void OnDpiChanged()
+    {
+        // The WebView2 page scales its CSS itself; only keep the native minimum size DPI-correct.
+        try
+        {
+            float scale = Math.Max(1f, DeviceDpi / 96f);
+            Size minOuter = SizeFromClientSize(new Size((int)Math.Round(720 * scale), (int)Math.Round(600 * scale)));
+            MinimumSize = minOuter;
         }
         catch
         {
-            // Older Windows builds do not have the dark-title-bar attribute; the app content is still dark.
         }
+    }
 
+    // =====================================================================
+    //  Host chrome (theme)
+    // =====================================================================
+
+    private void ApplyHostPalette()
+    {
+        HostPalette palette = HostTheme.GetPalette(_themeResolved);
         try
         {
-            // Dark Explorer scrollbars for the log box on Windows 11; harmless if unsupported.
-            SetWindowTheme(_logBox.Handle, "DarkMode_Explorer", null);
-            SetWindowTheme(_deviceCombo.Handle, "DarkMode_Explorer", null);
+            SuspendLayout();
+            BackColor = palette.WindowBack;
+            ForeColor = palette.Text;
+            if (_fallbackLabel != null)
+            {
+                _fallbackLabel.BackColor = palette.WindowBack;
+                _fallbackLabel.ForeColor = palette.Text;
+            }
+            if (_webView != null)
+            {
+                try { _webView.DefaultBackgroundColor = palette.WindowBack; } catch { }
+            }
+            if (_trayMenu != null)
+            {
+                _trayMenu.BackColor = palette.TrayBack;
+                _trayMenu.ForeColor = palette.TrayText;
+                // Rebuild the renderer so its base ProfessionalColorTable also carries the new palette.
+                if (_trayRenderer != null)
+                {
+                    _trayRenderer = new TrayMenuRenderer(palette);
+                    _trayMenu.Renderer = _trayRenderer;
+                }
+                _trayMenu.Refresh();
+            }
+            ResumeLayout(false);
+        }
+        catch
+        {
+        }
+        ApplyDwmTitleBar();
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    private void ApplyDwmTitleBar()
+    {
+        if (!IsHandleCreated) return;
+        try
+        {
+            int dark = string.Equals(_themeResolved, HostTheme.Dark, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+), 19 = older pre-release id.
+            int hr = DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            if (hr != 0) DwmSetWindowAttribute(Handle, 19, ref dark, sizeof(int));
         }
         catch
         {
         }
     }
 
-    // ------------------------------------------------------------------ UI construction
+    // =====================================================================
+    //  WebView2 host
+    // =====================================================================
 
-    private void BuildUi()
+    private void BuildWebShellHost()
     {
-        SuspendLayout();
+        _fallbackLabel = new Label
+        {
+            Name = "fallbackLabel",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Padding = new Padding(32),
+            Font = _fallbackFont,
+            Visible = false,
+            UseMnemonic = false,
+            AccessibleName = "PhoneAudio 界面不可用",
+            BackColor = HostTheme.GetPalette(_themeResolved).WindowBack,
+            ForeColor = HostTheme.GetPalette(_themeResolved).Text,
+        };
 
-        var header = new Panel
+        _webView = new WebView2
         {
-            Dock = DockStyle.Top,
-            Height = 72,
-            BackColor = HeaderBack,
-            AccessibleName = "PhoneAudio 标题栏"
+            Name = "webShell",
+            Dock = DockStyle.Fill,
         };
-        var title = new Label
-        {
-            Text = "PhoneAudio",
-            AutoSize = false,
-            Location = new Point(24, 5),
-            Size = new Size(300, 42),
-            Font = new Font("Segoe UI", 22F, FontStyle.Bold),
-            ForeColor = UiTheme.HeaderText,
-            BackColor = Color.Transparent,
-            TextAlign = ContentAlignment.MiddleLeft
-        };
-        var subtitle = new Label
-        {
-            Text = "只接收已绑定 iPhone 的 A2DP 媒体音频",
-            AutoSize = false,
-            Location = new Point(27, 49),
-            Size = new Size(420, 20),
-            Font = new Font("Microsoft YaHei UI", 9F),
-            ForeColor = UiTheme.HeaderMuted,
-            BackColor = Color.Transparent
-        };
-        var routeTag = new Label
-        {
-            Text = "iPhone → Windows",
-            AutoSize = false,
-            Dock = DockStyle.Right,
-            Width = 220,
-            Padding = new Padding(0, 0, 24, 0),
-            Font = new Font("Segoe UI", 10F, FontStyle.Bold),
-            ForeColor = UiTheme.HeaderMuted,
-            BackColor = Color.Transparent,
-            TextAlign = ContentAlignment.MiddleRight
-        };
-        header.Controls.Add(title);
-        header.Controls.Add(subtitle);
-        header.Controls.Add(routeTag);
+        try { _webView.DefaultBackgroundColor = HostTheme.GetPalette(_themeResolved).WindowBack; } catch { }
 
-        var deviceCaption = new Label
+        Controls.Add(_webView);
+        Controls.Add(_fallbackLabel);
+    }
+
+    private async Task InitializeWebShellAsync()
+    {
+        if (_webInitStarted) return;
+        _webInitStarted = true;
+        _webRoot = Path.Combine(AppContext.BaseDirectory, "Web");
+        _userDataFolder = Path.Combine(AppPaths.DataDir, "webview2");
+        string indexPath = Path.Combine(_webRoot, "index.html");
+        // Start the watchdog before any await: environment creation itself can stall on a broken runtime.
+        try { _shellTimeoutTimer.Start(); } catch { }
+        try
         {
-            Text = "iPhone",
-            AutoSize = false,
-            Location = new Point(24, 93),
-            Size = new Size(64, 24),
-            ForeColor = TextMuted,
-            TextAlign = ContentAlignment.MiddleLeft
-        };
-        _deviceCombo.Name = "deviceCombo";
-        _deviceCombo.AccessibleName = "已绑定 iPhone";
-        _deviceCombo.Location = new Point(90, 89);
-        _deviceCombo.Size = new Size(372, 30);
-        _deviceCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-        _deviceCombo.Font = new Font("Microsoft YaHei UI", 9.5F);
-        _deviceCombo.IntegralHeight = false;
-        _deviceCombo.DropDownHeight = 240;
-        _deviceCombo.BackColor = UiTheme.ButtonBack;
-        _deviceCombo.ForeColor = UiTheme.Text;
-        _deviceCombo.FlatStyle = FlatStyle.Flat;
-        _deviceCombo.DrawMode = DrawMode.OwnerDrawFixed;
-        _deviceCombo.ItemHeight = 22;
-        _deviceCombo.DrawItem += (_, e) =>
-        {
-            if (e.Index < 0) return;
-            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            var back = selected ? UiTheme.Selection : UiTheme.CardAlt;
-            using (var brush = new SolidBrush(back))
+            if (!File.Exists(indexPath))
             {
-                e.Graphics.FillRectangle(brush, e.Bounds);
+                throw new FileNotFoundException("Web 界面文件缺失：" + indexPath, indexPath);
             }
-            var text = _deviceCombo.GetItemText(_deviceCombo.Items[e.Index]);
-            TextRenderer.DrawText(e.Graphics, text, _deviceCombo.Font, e.Bounds, UiTheme.Text, back,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-        };
-        _deviceCombo.SelectedIndexChanged += OnDeviceSelectionChanged;
+            Directory.CreateDirectory(_userDataFolder);
 
-        _refreshButton.Name = "refreshButton";
-        _refreshButton.AccessibleName = "刷新已绑定 iPhone";
-        _refreshButton.Location = new Point(474, 88);
-        _refreshButton.Size = new Size(80, 30);
-        _refreshButton.Click += async (_, _) =>
-        {
-            _log.Info("ui-refresh", "User requested device refresh");
-            await RefreshDevicesAsync(autoConnect: false);
-        };
+            CoreWebView2Environment environment = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, null);
+            if (_closing || IsDisposed || _webInitFailed) return;
+            await _webView.EnsureCoreWebView2Async(environment);
+            if (_closing || IsDisposed || _webInitFailed) return;
 
-        _startButton.Name = "startButton";
-        _startButton.Location = new Point(566, 88);
-        _startButton.Size = new Size(170, 30);
-        _startButton.Click += (_, _) => OnStartButtonClick();
-
-        var statusCard = new CardPanel
-        {
-            Location = new Point(24, 132),
-            Size = new Size(712, 180)
-        };
-        var statusTitle = new Label
-        {
-            Text = "接收状态",
-            AutoSize = false,
-            Location = new Point(16, 10),
-            Size = new Size(140, 20),
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
-            ForeColor = TextDark
-        };
-        var sinkTag = new Label
-        {
-            Text = "仅 A2DP Sink",
-            AutoSize = false,
-            Location = new Point(576, 11),
-            Size = new Size(120, 18),
-            Font = new Font("Microsoft YaHei UI", 8.5F),
-            ForeColor = Accent,
-            TextAlign = ContentAlignment.MiddleRight
-        };
-        statusCard.Controls.Add(statusTitle);
-        statusCard.Controls.Add(sinkTag);
-
-        string[] captions = { "绑定", "接收服务（StartAsync）", "连接（OpenAsync）", "媒体流（实际音频）", "实际输出端点", "采集端点" };
-        Label[] values = { _pairingValue, _sinkValue, _connectionValue, _streamingValue, _outputValue, _captureValue };
-        for (int i = 0; i < captions.Length; i++)
-        {
-            int y = 36 + i * 23;
-            var caption = new Label
+            _core = _webView.CoreWebView2;
+            if (!ConfigureCore())
             {
-                Name = "captionLabel" + i,
-                Text = captions[i],
-                AutoSize = true,
-                Location = new Point(16, y),
-                ForeColor = TextMuted,
-                TextAlign = ContentAlignment.MiddleLeft,
-                UseMnemonic = false
-            };
-            var value = values[i];
-            value.Name = i == 4 ? "outputValue" : "statusValue" + i;
-            // No fixed AccessibleName here: a Label's UI Automation name then follows
-            // its current Text, so assistive technology reads the live value instead
-            // of the caption that happened to be set when the control was created.
-            value.Text = "—";
-            value.AutoSize = false;
-            value.AutoEllipsis = true;
-            value.Location = new Point(252, y);
-            value.Size = new Size(444, 20);
-            value.UseMnemonic = false;
-            value.ForeColor = TextDark;
-            value.TextAlign = ContentAlignment.MiddleLeft;
-            if (i == 4)
-            {
-                _outputCaption.Name = "outputCaption";
-                _outputCaption.Text = captions[i];
-                _outputCaption.AutoSize = true;
-                _outputCaption.Location = new Point(16, y);
-                _outputCaption.ForeColor = TextMuted;
-                _outputCaption.TextAlign = ContentAlignment.MiddleLeft;
-                _outputCaption.UseMnemonic = false;
-                statusCard.Controls.Add(_outputCaption);
-            }
-            else
-            {
-                statusCard.Controls.Add(caption);
-            }
-            statusCard.Controls.Add(value);
-        }
-
-        _errorLabel.Name = "errorLabel";
-        _errorLabel.AutoSize = false;
-        _errorLabel.AutoEllipsis = true;
-        _errorLabel.Location = new Point(28, 320);
-        _errorLabel.Size = new Size(704, 34);
-        _errorLabel.ForeColor = DangerText;
-        _errorLabel.Visible = false;
-
-        _warningPanel.Name = "warningPanel";
-        _warningPanel.Location = new Point(24, 360);
-        _warningPanel.Size = new Size(712, 42);
-        _warningPanel.BackColor = WarningBack;
-        _warningPanel.Visible = false;
-        _warningLabel.Name = "warningLabel";
-        _warningLabel.AutoSize = false;
-        _warningLabel.AutoEllipsis = true;
-        _warningLabel.Location = new Point(12, 8);
-        _warningLabel.Size = new Size(588, 26);
-        _warningLabel.ForeColor = WarningFore;
-        _warningLabel.TextAlign = ContentAlignment.MiddleLeft;
-        _soundButton.Name = "soundSettingsButton";
-        _soundButton.AccessibleName = "打开 Windows 声音设置";
-        _soundButton.Location = new Point(620, 7);
-        _soundButton.Size = new Size(82, 28);
-        _soundButton.Click += (_, _) => OpenSoundSettings();
-        _warningPanel.Controls.Add(_warningLabel);
-        _warningPanel.Controls.Add(_soundButton);
-
-        var signalCard = new CardPanel
-        {
-            Location = new Point(24, 412),
-            Size = new Size(712, 76)
-        };
-        var signalCaption = new Label
-        {
-            Text = "手机音频信号",
-            AutoSize = false,
-            Location = new Point(16, 12),
-            Size = new Size(132, 20),
-            ForeColor = TextMuted,
-            TextAlign = ContentAlignment.MiddleLeft
-        };
-        _levelMeter.Name = "levelMeter";
-        _levelMeter.AccessibleName = "手机音频电平";
-        _levelMeter.Location = new Point(152, 17);
-        _levelMeter.Size = new Size(332, 12);
-        _levelText.AutoSize = false;
-        _levelText.Location = new Point(496, 10);
-        _levelText.Size = new Size(200, 22);
-        _levelText.ForeColor = TextMuted;
-        _levelText.TextAlign = ContentAlignment.MiddleRight;
-        _levelText.Text = "无信号";
-        _statsLabel.AutoSize = false;
-        _statsLabel.Location = new Point(16, 40);
-        _statsLabel.Size = new Size(680, 22);
-        _statsLabel.ForeColor = TextMuted;
-        _statsLabel.AutoEllipsis = true;
-        _statsLabel.Text = "缓冲 0 ms · 已接收 0.0 MB";
-        signalCard.Controls.Add(signalCaption);
-        signalCard.Controls.Add(_levelMeter);
-        signalCard.Controls.Add(_levelText);
-        signalCard.Controls.Add(_statsLabel);
-
-        var logCaption = new Label
-        {
-            Text = "最近事件",
-            AutoSize = false,
-            Location = new Point(24, 500),
-            Size = new Size(180, 20),
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
-            ForeColor = TextDark,
-            TextAlign = ContentAlignment.MiddleLeft
-        };
-        var logHint = new Label
-        {
-            Text = "日志仅保存在本机",
-            AutoSize = false,
-            Location = new Point(570, 501),
-            Size = new Size(166, 18),
-            Font = new Font("Microsoft YaHei UI", 8.5F),
-            ForeColor = TextMuted,
-            TextAlign = ContentAlignment.MiddleRight
-        };
-        _logBox.Name = "recentLog";
-        _logBox.AccessibleName = "最近事件日志";
-        _logBox.Location = new Point(24, 522);
-        _logBox.Size = new Size(712, 84);
-        _logBox.Multiline = true;
-        _logBox.ReadOnly = true;
-        _logBox.WordWrap = true;
-        _logBox.ScrollBars = ScrollBars.Vertical;
-        _logBox.BorderStyle = BorderStyle.FixedSingle;
-        _logBox.BackColor = UiTheme.LogBack;
-        _logBox.ForeColor = UiTheme.LogText;
-        _logBox.Font = new Font("Consolas", 8.25F);
-        _logBox.TabStop = false;
-
-        _autoReconnectCheck.Name = "autoReconnectCheck";
-        _autoReconnectCheck.AccessibleName = "断线后自动重连";
-        _autoReconnectCheck.Text = "断线后自动重连";
-        _autoReconnectCheck.AutoSize = true;
-        _autoReconnectCheck.ForeColor = TextDark;
-        _autoReconnectCheck.Location = new Point(24, 615);
-        _autoReconnectCheck.Checked = _settings.AutoReconnect;
-        _autoReconnectCheck.CheckedChanged += (_, _) =>
-        {
-            if (_initializing) return;
-            _settings.AutoReconnect = _autoReconnectCheck.Checked;
-            SaveSettings();
-            _engine.UpdateAutoReconnect(_settings.AutoReconnect);
-            _log.Info("ui-auto-reconnect", "Auto reconnect preference changed", new { enabled = _settings.AutoReconnect });
-        };
-
-        _autoConnectCheck.Name = "autoConnectCheck";
-        _autoConnectCheck.AccessibleName = "启动时自动连接";
-        _autoConnectCheck.Text = "启动时自动连接";
-        _autoConnectCheck.AutoSize = true;
-        _autoConnectCheck.ForeColor = TextDark;
-        _autoConnectCheck.Location = new Point(166, 615);
-        _autoConnectCheck.Checked = _settings.AutoConnectOnLaunch;
-        _autoConnectCheck.CheckedChanged += (_, _) =>
-        {
-            if (_initializing) return;
-            _settings.AutoConnectOnLaunch = _autoConnectCheck.Checked;
-            SaveSettings();
-            _log.Info("ui-auto-connect", "Auto connect on launch preference changed", new { enabled = _settings.AutoConnectOnLaunch });
-        };
-
-        _startWithWindowsCheck.Name = "startWithWindowsCheck";
-        _startWithWindowsCheck.AccessibleName = "开机自启";
-        _startWithWindowsCheck.Text = "开机自启";
-        _startWithWindowsCheck.AutoSize = true;
-        _startWithWindowsCheck.ForeColor = TextDark;
-        _startWithWindowsCheck.Location = new Point(302, 615);
-        _startWithWindowsCheck.Checked = StartupRegistration.IsEnabled();
-        _startWithWindowsCheck.CheckedChanged += (_, _) =>
-        {
-            if (_initializing) return;
-            bool enabled = _startWithWindowsCheck.Checked;
-            if (!StartupRegistration.TrySet(enabled, out var error))
-            {
-                _log.Error("ui-startup", "Could not update Windows startup entry", new { enabled, error });
-                MessageBox.Show(this, "设置开机自启失败：\n" + error, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                _initializing = true;
-                _startWithWindowsCheck.Checked = StartupRegistration.IsEnabled();
-                _initializing = false;
+                HandleShellFailure("WebView2 环境不可用", null, "ui-shell-failed");
                 return;
             }
-            _log.Info("ui-startup", "Windows startup preference changed", new { enabled, exe = Application.ExecutablePath });
-        };
 
-        _logsButton.Name = "logsButton";
-        _logsButton.AccessibleName = "打开日志目录";
-        _logsButton.Location = new Point(468, 610);
-        _logsButton.Size = new Size(110, 32);
-        _logsButton.Click += (_, _) => OpenLogDirectory();
+            // Optional pre-boot hint so the page can pick its theme before first paint.
+            try
+            {
+                string boot = "window.__PHONEAUDIO_BOOT = " + JsonSerializer.Serialize(new
+                {
+                    preference = _themePreference,
+                    systemTheme = HostTheme.ResolveSystemTheme(),
+                }) + ";";
+                await _core.AddScriptToExecuteOnDocumentCreatedAsync(boot);
+            }
+            catch
+            {
+            }
+            if (_closing || IsDisposed) return;
 
-        _hideButton.Name = "hideButton";
-        _hideButton.AccessibleName = "隐藏到托盘";
-        _hideButton.Location = new Point(588, 610);
-        _hideButton.Size = new Size(148, 32);
-        _hideButton.Click += (_, _) => HideToTray();
-
-        Controls.Add(header);
-        Controls.Add(deviceCaption);
-        Controls.Add(_deviceCombo);
-        Controls.Add(_refreshButton);
-        Controls.Add(_startButton);
-        Controls.Add(statusCard);
-        Controls.Add(_errorLabel);
-        Controls.Add(_warningPanel);
-        Controls.Add(signalCard);
-        Controls.Add(logCaption);
-        Controls.Add(logHint);
-        Controls.Add(_logBox);
-        Controls.Add(_autoReconnectCheck);
-        Controls.Add(_autoConnectCheck);
-        Controls.Add(_startWithWindowsCheck);
-        Controls.Add(_logsButton);
-        Controls.Add(_hideButton);
-
-        ResumeLayout(false);
-        PerformLayout();
+            _shellTimeoutTimer.Start();
+            _core.Navigate(ShellUrl);
+        }
+        catch (Exception ex)
+        {
+            HandleShellFailure("WebView2 初始化失败", ex, "ui-shell-failed");
+        }
     }
 
-    private void BuildTray()
+    private bool ConfigureCore()
     {
-        _trayMenu = new ContextMenuStrip
+        try
         {
-            BackColor = UiTheme.CardBack,
-            ForeColor = TextDark,
-            Renderer = new ToolStripProfessionalRenderer(new DarkColorTable())
-        };
-        var showItem = new ToolStripMenuItem("显示主窗口") { ForeColor = TextDark };
-        showItem.Click += (_, _) => ShowFromTray();
-        _trayToggleItem = new ToolStripMenuItem("启用并接收") { ForeColor = TextDark };
-        _trayToggleItem.Click += (_, _) => OnTrayToggle();
-        var exitItem = new ToolStripMenuItem("退出") { ForeColor = TextDark };
-        exitItem.Click += (_, _) => ExitApplication();
-        _trayMenu.Items.Add(showItem);
-        _trayMenu.Items.Add(_trayToggleItem);
-        _trayMenu.Items.Add(new ToolStripSeparator());
-        _trayMenu.Items.Add(exitItem);
+            CoreWebView2Settings s = _core.Settings;
+            s.AreDevToolsEnabled = false;
+            s.AreDefaultContextMenusEnabled = false;
+            s.IsStatusBarEnabled = false;
+            s.IsZoomControlEnabled = false;
+            s.IsBuiltInErrorPageEnabled = true;
+            s.IsWebMessageEnabled = true;
+            try { s.IsGeneralAutofillEnabled = false; } catch { }
+            try { s.IsPasswordAutosaveEnabled = false; } catch { }
+            try { s.AreBrowserAcceleratorKeysEnabled = false; } catch { }
+            try { s.IsPinchZoomEnabled = false; } catch { }
+            try { s.IsSwipeNavigationEnabled = false; } catch { }
 
-        _trayIcon = new NotifyIcon
+            _core.SetVirtualHostNameToFolderMapping(VirtualHost, _webRoot, CoreWebView2HostResourceAccessKind.Allow);
+            _core.NavigationStarting += OnNavigationStarting;
+            _core.NavigationCompleted += OnNavigationCompleted;
+            _core.WebMessageReceived += OnWebMessageReceived;
+            _core.NewWindowRequested += OnNewWindowRequested;
+            _core.ProcessFailed += OnProcessFailed;
+            _core.DocumentTitleChanged += (_, _) =>
+            {
+                try
+                {
+                    if (!string.Equals(Text, ViewModelBuilder.AppTitle, StringComparison.Ordinal))
+                    {
+                        Text = ViewModelBuilder.AppTitle;
+                    }
+                }
+                catch
+                {
+                }
+            };
+            return true;
+        }
+        catch (Exception ex)
         {
-            Icon = SystemIcons.Application,
-            Text = "PhoneAudio — 未启用",
-            ContextMenuStrip = _trayMenu,
-            Visible = true
-        };
-        _trayIcon.DoubleClick += (_, _) => ShowFromTray();
+            _log.Error("ui-shell-failed", "Could not configure WebView2", new { error = ex.ToString() });
+            return false;
+        }
     }
 
-    private static Button MakeButton(string text, bool primary)
+    private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        var b = new Button
+        string uri = e.Uri ?? "";
+        if (uri.StartsWith(VirtualHostOrigin, StringComparison.OrdinalIgnoreCase))
         {
-            Text = text,
-            FlatStyle = FlatStyle.Flat,
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
-            Cursor = Cursors.Hand,
-            UseVisualStyleBackColor = false,
-            TabStop = true
-        };
-        b.FlatAppearance.BorderSize = 1;
-        if (primary)
+            // A fresh document (initial load or reload) must report "ready" before views are pushed.
+            try
+            {
+                if (e.NavigationKind == CoreWebView2NavigationKind.NewDocument
+                    || e.NavigationKind == CoreWebView2NavigationKind.Reload)
+                {
+                    _jsReady = false;
+                }
+            }
+            catch
+            {
+            }
+            return;
+        }
+        e.Cancel = true;
+        if (!_closing)
         {
-            b.BackColor = Accent;
-            b.ForeColor = UiTheme.OnAccent;
-            b.FlatAppearance.BorderColor = Accent;
-            b.FlatAppearance.MouseOverBackColor = AccentHover;
-            b.FlatAppearance.MouseDownBackColor = AccentDown;
+            _log.Warn("ui-shell-nav-blocked", "Blocked web shell navigation outside the local shell", new { uri });
+        }
+    }
+
+    private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        if (!_closing)
+        {
+            _log.Warn("ui-shell-nav-blocked", "Blocked web shell new window request", new { uri = e.Uri ?? "" });
+        }
+    }
+
+    private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (_closing || IsDisposed) return;
+        if (e.IsSuccess) return;
+        if (e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+        _jsReady = false;
+        HandleShellFailure("界面页面加载失败（" + e.WebErrorStatus + "）", null, "ui-shell-failed");
+    }
+
+    private void OnProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        if (_closing || IsDisposed) return;
+        _log.Error("ui-shell-process-failed", "WebView2 process failed", new { kind = e.ProcessFailedKind.ToString() });
+        bool recoverable = e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited
+            || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive;
+        if (recoverable && _rendererReloads == 0 && _core != null)
+        {
+            _rendererReloads++;
+            _jsReady = false;
+            _lastSignature = null;
+            try
+            {
+                _core.Reload();
+                _shellTimeoutTimer.Start();
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log.Error("ui-shell-failed", "Could not reload the web shell after a renderer failure", new { error = ex.Message });
+            }
+        }
+        HandleShellFailure("界面进程意外退出", null, "ui-shell-failed");
+    }
+
+    private void OnShellTimeout()
+    {
+        _shellTimeoutTimer.Stop();
+        if (_jsReady || _webInitFailed || _closing || IsDisposed) return;
+        HandleShellFailure("界面在限定时间内没有完成初始化", null, "ui-shell-failed");
+    }
+
+    private void HandleShellFailure(string message, Exception ex, string kind)
+    {
+        if (_closing || IsDisposed) return;
+        bool first = !_webInitFailed;
+        _webInitFailed = true;
+        _jsReady = false;
+        try { _shellTimeoutTimer.Stop(); } catch { }
+        if (!first) return;
+        string detail = ex != null ? ex.Message : "";
+        string full = message + (string.IsNullOrEmpty(detail) ? "" : "：" + detail);
+        _log.Error(kind, "Web shell unavailable; showing fallback text", new
+        {
+            message = full,
+            webRoot = _webRoot,
+            userDataFolder = _userDataFolder,
+            error = ex?.ToString(),
+        });
+        ShowFallback(full);
+    }
+
+    private void ShowFallback(string reason)
+    {
+        if (_fallbackLabel == null || IsDisposed) return;
+        _fallbackLabel.Text =
+            "PhoneAudio 界面无法加载。\n\n" +
+            reason + "\n\n" +
+            "应用仍在后台运行；接收与托盘功能不受影响。\n" +
+            "右键单击系统托盘中的 PhoneAudio 图标可退出。\n\n" +
+            "如果问题持续出现，请确认已安装 Microsoft Edge WebView2 Runtime，并检查程序目录下的 Web 文件夹。";
+        _fallbackLabel.Visible = true;
+        _fallbackLabel.BringToFront();
+        try { _webView.Visible = false; } catch { }
+    }
+
+    private void PostJson(object message)
+    {
+        if (_closing || IsDisposed || !_jsReady || _core == null) return;
+        try
+        {
+            _core.PostWebMessageAsJson(JsonSerializer.Serialize(message, JsJsonOptions));
+        }
+        catch (Exception ex)
+        {
+            if (!_postFailureLogged)
+            {
+                _postFailureLogged = true;
+                _log.Error("ui-shell-failed", "Could not post a message to the web shell", new { error = ex.Message });
+            }
+        }
+    }
+
+    private void SendFocus(string target)
+    {
+        if (string.IsNullOrEmpty(target)) return;
+        if (_closing || IsDisposed) return;
+        if (!_jsReady || _core == null)
+        {
+            _pendingFocus = target;
+            return;
+        }
+        try
+        {
+            _core.PostWebMessageAsJson(JsonSerializer.Serialize(new FocusMessage { Target = target }, JsJsonOptions));
+        }
+        catch (Exception ex)
+        {
+            _log.Error("ui-shell-failed", "Could not send the focus message", new { target, error = ex.Message });
+        }
+    }
+
+    // =====================================================================
+    //  Web shell -> host messages
+    // =====================================================================
+
+    private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        if (_closing || IsDisposed) return;
+        try
+        {
+            string raw = e.WebMessageAsJson;
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            using JsonDocument doc = JsonDocument.Parse(raw);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.String)
+            {
+                // Tolerate pages that post a JSON string instead of an object.
+                string inner = root.GetString();
+                if (string.IsNullOrWhiteSpace(inner)) return;
+                using JsonDocument innerDoc = JsonDocument.Parse(inner);
+                HandleWebMessage(innerDoc.RootElement);
+                return;
+            }
+            HandleWebMessage(root);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("ui-shell-message", "Could not process a web shell message", new { error = ex.Message });
+        }
+    }
+
+    private void HandleWebMessage(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return;
+        string type = GetString(root, "type");
+        if (string.IsNullOrEmpty(type)) return;
+        switch (type)
+        {
+            case "ready":
+                OnShellReady(root);
+                break;
+            case "rendered":
+                OnShellRendered(root);
+                break;
+            case "jsError":
+                _log.Error("ui-shell-js-error", "Web shell script error", new
+                {
+                    message = GetString(root, "message") ?? "",
+                    source = GetString(root, "source") ?? "",
+                    line = GetLong(root, "line"),
+                });
+                break;
+            case "action":
+                OnActionMessage(GetString(root, "action"));
+                break;
+            case "previousTrack":
+            case "nextTrack":
+            case "playPause":
+                OnTransportCommand(type);
+                break;
+            case "seekTo":
+                OnSeekTo(GetDouble(root, "seconds"));
+                break;
+            case "alertAction":
+                OnAlertActionMessage(GetString(root, "action"));
+                break;
+            case "refresh":
+                OnRefreshRequested();
+                break;
+            case "selectDevice":
+                OnSelectDeviceMessage(GetString(root, "address"));
+                break;
+            case "buffer":
+                OnBufferMessage(root);
+                break;
+            case "quality":
+                OnQualityMessage(GetString(root, "value"));
+                break;
+            case "selectOutput":
+                OnSelectOutputMessage(GetString(root, "id"));
+                break;
+            case "toggleDetails":
+                OnToggleDetails();
+                break;
+            case "openLogs":
+                OpenLogDirectory();
+                break;
+            case "hide":
+                HideToTray();
+                break;
+            case "checkbox":
+                OnCheckboxMessage(GetString(root, "name"), GetBool(root, "checked"));
+                break;
+            case "theme":
+                OnThemeMessage(GetString(root, "preference"), GetString(root, "resolved"));
+                break;
+            default:
+                _log.Warn("ui-shell-message", "Ignored unknown web shell message", new { type });
+                break;
+        }
+    }
+
+    private void OnShellReady(JsonElement root)
+    {
+        if (_closing || IsDisposed || _webInitFailed) return;
+        try { _shellTimeoutTimer.Stop(); } catch { }
+        _jsReady = true;
+        double dpr = GetDouble(root, "dpr");
+        string fonts = GetString(root, "fonts") ?? "";
+        double viewportWidth = 0, viewportHeight = 0;
+        if (root.TryGetProperty("viewport", out JsonElement viewport) && viewport.ValueKind == JsonValueKind.Object)
+        {
+            viewportWidth = GetDouble(viewport, "width");
+            viewportHeight = GetDouble(viewport, "height");
+        }
+        string systemTheme = GetString(root, "systemTheme");
+        bool reducedMotion = GetBool(root, "reducedMotion");
+        long elapsedMs = -1;
+        try { elapsedMs = (long)(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds; } catch { }
+
+        if (!string.IsNullOrEmpty(systemTheme) && _themePreference == HostTheme.Auto)
+        {
+            string resolved = HostTheme.Normalize(systemTheme) == HostTheme.Dark ? HostTheme.Dark : HostTheme.Light;
+            if (!string.Equals(resolved, _themeResolved, StringComparison.OrdinalIgnoreCase))
+            {
+                _themeResolved = resolved;
+                ApplyHostPalette();
+            }
+        }
+
+        _log.Info("ui-shell-ready", "Web shell reported ready", new
+        {
+            elapsedMs,
+            dpr,
+            fonts,
+            viewportWidth,
+            viewportHeight,
+            systemTheme = systemTheme ?? "",
+            reducedMotion,
+            theme = _themeResolved,
+            themePreference = _themePreference,
+        });
+
+        // Resend the complete view after every ready/reload; no pushes happened before now.
+        ForceUpdateUi();
+
+        if (!string.IsNullOrEmpty(_pendingFocus))
+        {
+            string target = _pendingFocus;
+            _pendingFocus = null;
+            SendFocus(target);
+        }
+    }
+
+    private void OnShellRendered(JsonElement root)
+    {
+        if (!_jsReady || _closing) return;
+        long rev = GetLong(root, "rev");
+        string stateKey = GetString(root, "stateKey") ?? "";
+        string activeElement = GetString(root, "activeElement") ?? "";
+        double scrollTop = GetDouble(root, "scrollTop");
+        double scrollHeight = GetDouble(root, "scrollHeight");
+        double clientHeight = GetDouble(root, "clientHeight");
+
+        // Log once per state/focus change. Meter-only repaints keep the same state key, which
+        // avoids flooding "最近事件" and prevents a log -> view -> rendered feedback loop.
+        string key = stateKey + "|" + activeElement;
+        if (string.Equals(key, _lastRenderedKey, StringComparison.Ordinal)) return;
+        _lastRenderedKey = key;
+        _log.Info("ui-shell-rendered", "Web shell rendered view", new
+        {
+            rev,
+            stateKey,
+            activeElement,
+            scrollTop,
+            scrollHeight,
+            clientHeight,
+        });
+    }
+
+    private void OnActionMessage(string action)
+    {
+        string normalized = (action ?? "").Trim().ToLowerInvariant();
+        // The primary button is the only plain "action" the page sends; accept a missing
+        // action field as the start/stop toggle as well.
+        if (normalized.Length == 0) normalized = "start";
+        switch (normalized)
+        {
+            case "start":
+                StartReceiving();
+                break;
+            case "stop":
+                StopReceiving();
+                break;
+            case "toggle":
+                OnStartButtonClick();
+                break;
+            case "refresh":
+                OnRefreshRequested();
+                break;
+            case "openlogs":
+                OpenLogDirectory();
+                break;
+            case "hide":
+                HideToTray();
+                break;
+            case "soundsettings":
+                OpenSoundSettings();
+                break;
+            case "bluetoothsettings":
+                OpenBluetoothSettings();
+                break;
+            default:
+                _log.Warn("ui-shell-message", "Ignored unknown action message", new { action = action ?? "" });
+                break;
+        }
+    }
+
+    private void OnAlertActionMessage(string action)
+    {
+        _userActed = true;
+        switch ((action ?? "").Trim().ToLowerInvariant())
+        {
+            case "soundsettings":
+                OpenSoundSettings();
+                break;
+            case "refresh":
+                _ = RefreshDevicesAsync(autoConnect: false);
+                break;
+            case "bluetoothsettings":
+                OpenBluetoothSettings();
+                break;
+            default:
+                _log.Warn("ui-shell-message", "Ignored unknown alert action", new { action = action ?? "" });
+                break;
+        }
+    }
+
+    private void OnRefreshRequested()
+    {
+        _userActed = true;
+        _log.Info("ui-refresh", "User requested device refresh");
+        _ = RefreshDevicesAsync(autoConnect: false);
+    }
+
+    private void OnSelectDeviceMessage(string address)
+    {
+        if (string.IsNullOrEmpty(address)) return;
+        if (_model != null && !_model.CanChangeSource) return; // receiving: source is locked
+        PhoneDevice device = _devices.FirstOrDefault(d => string.Equals(d.Address, address, StringComparison.OrdinalIgnoreCase));
+        if (device == null) return;
+        if (_ctx.Selected != null && string.Equals(_ctx.Selected.Address, device.Address, StringComparison.OrdinalIgnoreCase)) return;
+        _userActed = true;
+        _ctx.Selected = device;
+        _settings.SelectedDeviceId = device.Address;
+        try { _settings.Save(AppPaths.SettingsFile); } catch { }
+        _log.Info("ui-source", "User selected iPhone source", new { address = device.Address, name = device.Name });
+        UpdateUi();
+    }
+
+    private void OnBufferMessage(JsonElement root)
+    {
+        int delta = (int)Math.Clamp(GetLong(root, "delta"), -1000, 1000);
+        if (delta == 0) return;
+        int current = AudioProfile.NormalizeBuffer(_settings.BufferMs);
+        int next = AudioProfile.NormalizeBuffer(current + delta);
+        if (next == current) return;
+        _userActed = true;
+        _settings.BufferMs = next;
+        SaveSettings();
+        _engine.UpdateBufferTarget(next);
+        _log.Info("ui-audio", "Buffer target changed", new { bufferMs = next, delta });
+        UpdateUi();
+    }
+
+    private void OnQualityMessage(string value)
+    {
+        string quality = AudioProfile.NormalizeQuality(value);
+        int recommended = AudioProfile.RecommendedBufferMs(quality);
+        if (string.Equals(_settings.AudioQuality, quality, StringComparison.Ordinal) && _settings.BufferMs == recommended) return;
+        _userActed = true;
+        _settings.AudioQuality = quality;
+        _settings.BufferMs = recommended;
+        SaveSettings();
+        _engine.UpdateBufferTarget(recommended);
+        _log.Info("ui-audio", "Audio quality preset changed", new { quality, bufferMs = recommended });
+        UpdateUi();
+    }
+
+    private void OnSelectOutputMessage(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        OutputEndpointInfo device = _outputDevices.FirstOrDefault(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (device == null)
+        {
+            _outputFeedback = "所选输出设备已不可用，请从列表重新选择。";
+            _log.Warn("ui-output", "Selected output endpoint is not in the active list", new { id });
+            UpdateUi();
+            return;
+        }
+        _userActed = true;
+        if (OutputEndpointCatalog.TrySetDefault(id, out string error))
+        {
+            _outputFeedback = "";
+            _log.Info("ui-output", "Changed the Windows default output", new { id, name = device.Name });
+            _lastOutputRefreshUtc = DateTime.MinValue;
+            RefreshOutputDevices();
         }
         else
         {
-            b.BackColor = UiTheme.ButtonBack;
-            b.ForeColor = TextDark;
-            b.FlatAppearance.BorderColor = UiTheme.ButtonBorder;
-            b.FlatAppearance.MouseOverBackColor = UiTheme.ButtonHover;
-            b.FlatAppearance.MouseDownBackColor = UiTheme.ButtonDown;
-        }
-        return b;
-    }
-
-    // ------------------------------------------------------------------ device discovery and actions
-
-    private PhoneDevice GetSelectedDevice()
-    {
-        return (_deviceCombo.SelectedItem as DeviceItem)?.Device;
-    }
-
-    private void OnDeviceSelectionChanged(object sender, EventArgs e)
-    {
-        if (_initializing || _loadingDevices || _populatingDevices) return;
-        var selected = GetSelectedDevice();
-        if (selected == null) return;
-        if (!string.Equals(_settings.SelectedDeviceId, selected.A2dpDeviceId, StringComparison.Ordinal))
-        {
-            _settings.SelectedDeviceId = selected.A2dpDeviceId;
-            SaveSettings();
-            _log.Info("ui-device-selected", "User selected an iPhone", new { name = selected.Name, address = selected.Address });
+            _outputFeedback = "无法切换默认输出：" + error;
+            _log.Error("ui-output", "Could not change the Windows default output", new { id, error });
         }
         UpdateUi();
+    }
+
+    private void RefreshOutputDevices()
+    {
+        _lastOutputRefreshUtc = DateTime.UtcNow;
+        List<OutputEndpointInfo> devices = OutputEndpointCatalog.EnumerateActive(out string error);
+        if (!string.IsNullOrEmpty(error))
+        {
+            if (!string.Equals(_outputDevicesError, error, StringComparison.Ordinal))
+            {
+                _log.Error("ui-output", "Could not enumerate output devices", new { error });
+            }
+            _outputDevicesError = error;
+            _outputDevices = devices;
+            return;
+        }
+        if (!string.IsNullOrEmpty(_outputDevicesError))
+        {
+            _log.Info("ui-output", "Output devices are available again");
+        }
+        _outputDevicesError = "";
+        _outputDevices = devices;
+    }
+
+    private void OnToggleDetails()
+    {
+        _userActed = true;
+        _expanded = !_expanded;
+        UpdateUi();
+    }
+
+    private void OnCheckboxMessage(string name, bool isChecked)
+    {
+        switch ((name ?? "").Trim().ToLowerInvariant())
+        {
+            case "autoreconnect":
+                OnAutoReconnectChanged(isChecked);
+                break;
+            case "autoconnect":
+                OnAutoConnectChanged(isChecked);
+                break;
+            case "startwithwindows":
+                OnStartWithWindowsChanged(isChecked);
+                break;
+            case "onlineartwork":
+                OnOnlineArtworkChanged(isChecked);
+                break;
+            default:
+                _log.Warn("ui-shell-message", "Ignored unknown checkbox message", new { name = name ?? "", @checked = isChecked });
+                break;
+        }
+    }
+
+    private void OnAutoReconnectChanged(bool value)
+    {
+        _userActed = true;
+        _settings.AutoReconnect = value;
+        SaveSettings();
+        _engine.UpdateAutoReconnect(value);
+        _log.Info("ui-auto-reconnect", "Auto reconnect preference changed", new { enabled = _settings.AutoReconnect });
+        UpdateUi();
+    }
+
+    private void OnAutoConnectChanged(bool value)
+    {
+        _userActed = true;
+        _settings.AutoConnectOnLaunch = value;
+        SaveSettings();
+        _log.Info("ui-auto-connect", "Auto connect on launch preference changed", new { enabled = _settings.AutoConnectOnLaunch });
+        UpdateUi();
+    }
+
+    private void OnOnlineArtworkChanged(bool value)
+    {
+        _userActed = true;
+        _settings.OnlineArtwork = value;
+        SaveSettings();
+        if (!value)
+        {
+            // Stop showing covers at once; the on-disk cache is kept.
+            _artworkDataUri = null;
+            _artworkAlbumKey = null;
+        }
+        else
+        {
+            // Allow an immediate lookup for the current track.
+            _artworkAttemptedAlbumKey = null;
+            _npTrackSinceUtc = DateTime.UtcNow.AddSeconds(-2);
+        }
+        _log.Info("ui-online-artwork", "Online artwork preference changed", new { enabled = _settings.OnlineArtwork });
+        UpdateUi();
+    }
+
+    private void OnStartWithWindowsChanged(bool value)
+    {
+        _userActed = true;
+        if (!StartupRegistration.TrySet(value, out string error))
+        {
+            _log.Error("ui-startup", "Could not update Windows startup entry", new { enabled = value, error });
+            _viewCtx.StartupEnabled = StartupRegistration.IsEnabled();
+            ShowFooterFeedback("未能修改开机自启", "设置已恢复原状。请确认当前 Windows 用户有权限后再试。");
+            UpdateUi();
+            return;
+        }
+        ClearFooterFeedback();
+        _log.Info("ui-startup", "Windows startup preference changed", new { enabled = value, exe = Application.ExecutablePath });
+        UpdateUi();
+    }
+
+    private void OnThemeMessage(string preference, string resolved)
+    {
+        string normalized = HostTheme.Normalize(preference);
+        string resolvedNormalized;
+        if (string.Equals(resolved, HostTheme.Dark, StringComparison.OrdinalIgnoreCase)) resolvedNormalized = HostTheme.Dark;
+        else if (string.Equals(resolved, HostTheme.Light, StringComparison.OrdinalIgnoreCase)) resolvedNormalized = HostTheme.Light;
+        else resolvedNormalized = HostTheme.Resolve(normalized);
+
+        bool preferenceChanged = !string.Equals(normalized, _themePreference, StringComparison.OrdinalIgnoreCase);
+        bool resolvedChanged = !string.Equals(resolvedNormalized, _themeResolved, StringComparison.OrdinalIgnoreCase);
+        _themePreference = normalized;
+        _themeResolved = resolvedNormalized;
+
+        if (!string.Equals(_settings.ThemePreference, normalized, StringComparison.Ordinal))
+        {
+            _settings.ThemePreference = normalized;
+            SaveSettings();
+        }
+        if (preferenceChanged || resolvedChanged)
+        {
+            ApplyHostPalette();
+            _log.Info("ui-theme", "Theme changed", new { preference = normalized, resolved = resolvedNormalized });
+        }
+        UpdateUi();
+    }
+
+    // =====================================================================
+    //  View model push
+    // =====================================================================
+
+    private void OnTick()
+    {
+        if (_closing || IsDisposed || _inTick) return;
+        _inTick = true;
+        try
+        {
+            UpdateUi();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+        }
+        finally
+        {
+            _inTick = false;
+        }
+    }
+
+    private void ForceUpdateUi()
+    {
+        _lastSignature = null;
+        _lastLogReadUtc = DateTime.MinValue;
+        UpdateUi();
+    }
+
+    private void PushView(ReceiverStatus model, EngineSnapshot snap)
+    {
+        ViewModelContext c = _viewCtx;
+        c.Rev = 0;
+        ViewState state = ViewModelBuilder.Build(model, snap, _ctx, c);
+        string signature = JsonSerializer.Serialize(state, JsJsonOptions);
+        if (string.Equals(signature, _lastSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _lastSignature = signature;
+        _rev++;
+        state.Rev = _rev;
+        PostJson(new ViewMessage { State = state });
+    }
+
+    private void UpdateUi()
+    {
+        if (_closing || IsDisposed) return;
+        try
+        {
+            EngineSnapshot snap = _engine.Snapshot();
+            if (snap.Enabled && snap.Opened) _connectedSinceStart = true;
+            _ctx.EverStarted = _everStarted;
+            _ctx.ConnectedSinceStart = _connectedSinceStart;
+            _ctx.UserStopped = _userStopped && !snap.Enabled && !snap.StopRequested && snap.Failure == null;
+
+            ReceiverStatus model = ReceiverStatusBuilder.From(snap, _ctx);
+            _model = model;
+
+            // tray: icon/tooltip/menu mirror the same ReceiverStatus as the window
+            UpdateTray(model);
+
+            if (_lastEnabled != model.Enabled)
+            {
+                _lastEnabled = model.Enabled;
+                _log.Info("ui-state", "Receiver state changed", new { mainStatus = model.MainStatus, enabled = model.Enabled, opened = snap.Opened, streaming = snap.Streaming });
+            }
+
+            // Recent events are re-read at most every 950 ms. The WebView shell's per-render
+            // diagnostics stay in the JSONL log but would otherwise drown out real events here.
+            DateTime now = DateTime.UtcNow;
+            if (_lastOutputRefreshUtc == DateTime.MinValue || (now - _lastOutputRefreshUtc).TotalSeconds >= 2)
+            {
+                RefreshOutputDevices();
+            }
+            if (_lastLogReadUtc == DateTime.MinValue || (now - _lastLogReadUtc).TotalMilliseconds >= 950)
+            {
+                _lastLogReadUtc = now;
+                List<LogEntry> recent = _log.Recent(400)
+                    .Where(e => !IsShellDiagnostic(e))
+                    .TakeLast(9)
+                    .ToList();
+                _logsText = ViewModelBuilder.BuildLogsText(recent, out int count);
+                _logCount = count;
+            }
+
+            ViewModelContext c = _viewCtx;
+            c.ElapsedMs = _uptime.ElapsedMilliseconds;
+            c.Theme = _themeResolved;
+            c.ThemePreference = _themePreference;
+            c.IconDataUri = EnsureIconDataUri();
+            c.Expanded = _expanded;
+            c.LogsText = _logsText;
+            c.LogCount = _logCount;
+            c.AutoConnectChecked = _settings.AutoConnectOnLaunch;
+            c.AutoReconnectChecked = _settings.AutoReconnect;
+            c.OnlineArtworkChecked = _settings.OnlineArtwork;
+            c.StartupEnabled = StartupRegistration.IsEnabled();
+            c.LoadingDevices = _ctx.LoadingDevices;
+            c.FooterFeedback = _footerFeedback;
+            c.DetailFeedback = _detailFeedback;
+            c.Devices.Clear();
+            c.Devices.AddRange(_devices);
+            c.SelectedAddress = _ctx.Selected?.Address ?? "";
+            c.BufferMs = _settings.BufferMs;
+            c.AudioQuality = _settings.AudioQuality;
+            c.OutputDevices.Clear();
+            c.OutputDevices.AddRange(_outputDevices);
+            c.OutputDevicesError = _outputDevicesError;
+            c.OutputFeedback = _outputFeedback;
+            c.NowPlaying = BuildNowPlayingView();
+
+            PushView(model, snap);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+        }
+    }
+
+    private static bool IsShellDiagnostic(LogEntry e) =>
+        e.Kind == "ui-shell-rendered" || e.Kind == "ui-shell-ready";
+
+    private string EnsureIconDataUri()
+    {
+        if (_iconDataUri != null) return _iconDataUri;
+        try
+        {
+            using Bitmap bmp = UiIcons.ToBitmap(UiIcons.BaseResource, new Size(128, 128));
+            using MemoryStream ms = new();
+            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+            _iconDataUri = "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+        }
+        catch
+        {
+            _iconDataUri = "";
+        }
+        return _iconDataUri;
+    }
+
+    // =====================================================================
+    //  Behavior actions (ported from the pre-WebView2 window)
+    // =====================================================================
+
+    private async void OnShown(object sender, EventArgs e)
+    {
+        if (_closing) return;
+        UpdateUi();
+        _timer.Start();
+        Task shellInit = InitializeWebShellAsync();
+        await RefreshDevicesAsync(autoConnect: true);
+        ApplyInitialFocus();
+        await shellInit;
+    }
+
+    private void ApplyInitialFocus()
+    {
+        if (_initialFocusApplied) return;
+        if (!_ctx.ScanCompletedOnce) return;
+        _initialFocusApplied = true;
+        if (_userActed || IsDisposed || !IsHandleCreated || !Visible) return;
+        string target = _model != null && _model.ButtonEnabled && !_model.ButtonBusy
+            ? "startButton"
+            : "detailsToggle";
+        SendFocus(target);
     }
 
     private async Task RefreshDevicesAsync(bool autoConnect)
     {
         if (_loadingDevices) return;
-        var savedIdBeforeScan = _settings.SelectedDeviceId;
-        var savedDeviceBeforeScan = _devices.FirstOrDefault(d => d.A2dpDeviceId == savedIdBeforeScan);
-
         _loadingDevices = true;
-        _refreshButton.Enabled = false;
-        _deviceCombo.Enabled = false;
-        var oldScanMessage = _scanMessage;
-        _scanMessage = "正在扫描已绑定的 iPhone…";
+        _ctx.LoadingDevices = true;
+        _ctx.ScanFailure = null;
+        string selectedAddress = _ctx.Selected?.Address;
         UpdateUi();
         try
         {
-            var found = await DeviceCatalog.FindBondedIphonesAsync(_log);
-            _devices = found;
-            PopulateDevices();
-            _scanMessage = _devices.Count == 0
-                ? "未找到已绑定的 iPhone。请先在 Windows“设置 → 蓝牙和设备”中配对 iPhone；此应用只接受已绑定设备。"
-                : null;
-
-            if (autoConnect && !_autoConnectAttempted)
+            var devices = await DeviceCatalog.FindBondedIphonesAsync(_log);
+            _devices = devices ?? new List<PhoneDevice>();
+            PhoneDevice select = null;
+            int bestScore = -1;
+            foreach (var d in _devices)
+            {
+                int score = d.BluetoothConnected ? 1 : 0;
+                if (score > bestScore) { bestScore = score; select = d; }
+            }
+            // The previous selection wins regardless of Bluetooth state; otherwise the first
+            // Bluetooth-connected device (ties go to the first in catalog order).
+            if (selectedAddress != null)
+            {
+                PhoneDevice previous = _devices.FirstOrDefault(d => string.Equals(d.Address, selectedAddress, StringComparison.OrdinalIgnoreCase));
+                if (previous != null) select = previous;
+            }
+            if (select != null)
+            {
+                _ctx.Selected = _devices.FirstOrDefault(d => d.Address == select.Address) ?? select;
+            }
+            else
+            {
+                _ctx.Selected = null;
+            }
+            _ctx.ScanCompletedOnce = true;
+            _log.Info("ui-source", "Device scan finished", new { count = _devices.Count, connected = _devices.Count(d => d.BluetoothConnected) });
+            if (autoConnect && _settings.AutoConnectOnLaunch && !_autoConnectAttempted && select != null)
             {
                 _autoConnectAttempted = true;
-                if (_settings.AutoConnectOnLaunch && _devices.Count > 0)
+                var chosen = _devices.FirstOrDefault(d => d.Address == select.Address);
+                if (chosen != null)
                 {
-                    var target = savedDeviceBeforeScan != null ? _devices.FirstOrDefault(d => d.A2dpDeviceId == savedDeviceBeforeScan.A2dpDeviceId) : null;
-                    if (target != null)
-                    {
-                        _log.Info("ui-auto-connect", "Auto connecting on launch to the previously selected iPhone", new { name = target.Name, address = target.Address });
-                        StartSelectedDevice();
-                    }
+                    _log.Info("ui-auto-connect", "Launch auto-connect enabled; connecting to selected iPhone", new { address = chosen.Address });
+                    StartSelectedDevice(chosen);
                 }
             }
         }
         catch (Exception ex)
         {
-            _scanMessage = "扫描已绑定 iPhone 失败：" + ex.Message;
-            _log.Error("device-scan-failed", "Device scan failed in UI", new { error = ex.Message, errorType = ex.GetType().Name });
+            _ctx.ScanCompletedOnce = true;
+            _ctx.ScanFailure = new ReceiverFailure(ReceiverFailureKind.ScanFailed, ex.Message);
+            _log.Error("ui-source", "Device scan failed", new { ex.Message });
         }
         finally
         {
             _loadingDevices = false;
-            _refreshButton.Enabled = true;
-            _deviceCombo.Enabled = true;
+            _ctx.LoadingDevices = false;
             UpdateUi();
         }
     }
 
-    private void PopulateDevices()
+    private void StartSelectedDevice(PhoneDevice device)
     {
-        _populatingDevices = true;
-        try
-        {
-            var previous = GetSelectedDevice()?.A2dpDeviceId ?? _settings.SelectedDeviceId;
-            _deviceCombo.BeginUpdate();
-            _deviceCombo.Items.Clear();
-            foreach (var d in _devices)
-            {
-                _deviceCombo.Items.Add(new DeviceItem(d));
-            }
-            int index = -1;
-            if (!string.IsNullOrEmpty(previous))
-            {
-                for (int i = 0; i < _deviceCombo.Items.Count; i++)
-                {
-                    if (string.Equals(((DeviceItem)_deviceCombo.Items[i]).Device.A2dpDeviceId, previous, StringComparison.Ordinal))
-                    {
-                        index = i;
-                        break;
-                    }
-                }
-            }
-            if (index < 0 && _deviceCombo.Items.Count > 0) index = 0;
-            if (index >= 0) _deviceCombo.SelectedIndex = index;
-            _deviceCombo.EndUpdate();
-
-            if (index >= 0)
-            {
-                var selected = GetSelectedDevice();
-                if (selected != null && !string.Equals(_settings.SelectedDeviceId, selected.A2dpDeviceId, StringComparison.Ordinal))
-                {
-                    _settings.SelectedDeviceId = selected.A2dpDeviceId;
-                    SaveSettings();
-                }
-            }
-        }
-        finally
-        {
-            _populatingDevices = false;
-        }
-    }
-
-    private void OnStartButtonClick()
-    {
-        var snap = _engine.Snapshot();
-        if (snap.StopRequested) return;
-        if (snap.Enabled)
-        {
-            _log.Info("ui-disable", "User requested receiver stop");
-            _engine.Disable();
-            UpdateUi();
-            return;
-        }
-        var selected = GetSelectedDevice();
-        if (selected == null)
-        {
-            _scanMessage = "请先刷新并选择一个已绑定的 iPhone。";
-            UpdateUi();
-            return;
-        }
-        StartSelectedDevice();
-    }
-
-    private void StartSelectedDevice()
-    {
-        var selected = GetSelectedDevice();
-        if (selected == null)
-        {
-            _scanMessage = "请先刷新并选择一个已绑定的 iPhone。";
-            UpdateUi();
-            return;
-        }
-        if (_engine.Snapshot().Enabled) return;
-
-        _settings.SelectedDeviceId = selected.A2dpDeviceId;
-        SaveSettings();
-        _scanMessage = null;
-        _log.Info("ui-enable", "User requested receiver start", new { name = selected.Name, address = selected.Address, a2dpDeviceId = selected.A2dpDeviceId });
-        _engine.Enable(selected);
+        _log.Info("ui-start", "User requested start receiving", new { address = device.Address, name = device.Name });
+        _everStarted = true;
+        _userStopped = false;
+        _connectedSinceStart = false;
+        _engine.Enable(device);
         UpdateUi();
     }
 
-    private void OnTrayToggle()
+    // Tray menu keeps the legacy single toggle; the web page sends explicit
+    // start/stop from its two separate buttons. Start must never stop and
+    // stop must never start, whatever state the page last rendered.
+    private void OnStartButtonClick()
     {
-        var snap = _engine.Snapshot();
-        if (snap.StopRequested) return;
-        if (snap.Enabled)
+        EngineSnapshot snap = _engine.Snapshot();
+        if (snap.Enabled || snap.StopRequested) StopReceiving();
+        else StartReceiving();
+    }
+
+    private void StartReceiving()
+    {
+        _userActed = true;
+        if (_model == null || _model.ButtonBusy) return;
+        EngineSnapshot snap = _engine.Snapshot();
+        if (snap.Enabled || snap.StopRequested)
         {
-            _log.Info("ui-disable", "User requested receiver stop from tray");
-            _engine.Disable();
+            _log.Info("ui-start", "Start ignored: receiver is already enabled");
+            return;
+        }
+        if (!_model.ButtonEnabled)
+        {
+            _log.Warn("ui-start", "Start ignored: no bonded iPhone selected");
+            return;
+        }
+        _userStopped = false;
+        PhoneDevice device = _ctx.Selected;
+        if (device == null)
+        {
+            _log.Warn("ui-start", "No bonded iPhone selected for start");
             UpdateUi();
             return;
         }
-        if (GetSelectedDevice() != null)
+        StartSelectedDevice(device);
+    }
+
+    private void StopReceiving()
+    {
+        _userActed = true;
+        if (_model == null || _model.ButtonBusy) return;
+        EngineSnapshot snap = _engine.Snapshot();
+        if (!snap.Enabled && !snap.StopRequested)
         {
-            StartSelectedDevice();
+            _log.Info("ui-stop", "Stop ignored: receiver is not enabled");
+            return;
         }
-        else
+        _log.Info("ui-stop", "User requested stop receiving");
+        _engine.Disable();
+        _userStopped = true;
+        UpdateUi();
+    }
+
+    // Song transport (previous / play-pause / next) goes through the Apple
+    // Media Service GATT channel (AmsClient, verified on this machine
+    // 2026-12-27). The page keeps these buttons disabled until
+    // view.nowPlaying.canPlayPause/canPrevious/canNext become true.
+    private void OnTransportCommand(string command)
+    {
+        _userActed = true;
+        AmsSnapshot snap = _ams.Snapshot();
+        if (!snap.Connected)
         {
-            ShowFromTray();
+            _log.Warn("ui-transport", "Song transport command received but AMS is not connected", new { command, backend = "ams-disconnected" });
+            ShowFooterFeedback("还不能控制 iPhone 播放", "播放控制（AMS）尚未连接；接收不受影响。");
+            return;
         }
+        byte commandId = command switch
+        {
+            "previousTrack" => AmsClient.CommandPreviousTrack,
+            "nextTrack" => AmsClient.CommandNextTrack,
+            _ => AmsClient.CommandTogglePlayPause,
+        };
+        _log.Info("ui-transport", "User requested song transport command", new { command, commandId = (int)commandId });
+        _ = _ams.SendCommandAsync(commandId, command);
+    }
+
+    // Progress-bar drag: the page posts the target position; AmsClient
+    // closes the loop with SkipForward/SkipBackward because AMS has no
+    // absolute-seek command. See SeekPlanner for the precision limit.
+    private void OnSeekTo(double seconds)
+    {
+        _userActed = true;
+        AmsSnapshot snap = _ams.Snapshot();
+        if (!snap.Connected || snap.DurationSeconds <= 0)
+        {
+            _log.Warn("ui-seek", "Seek received but AMS/duration unavailable", new
+            {
+                seconds,
+                connected = snap.Connected,
+                durationSeconds = snap.DurationSeconds
+            });
+            return;
+        }
+        _log.Info("ui-seek", "User dragged progress bar", new
+        {
+            targetSeconds = Math.Round(seconds, 1),
+            fromSeconds = Math.Round(snap.ElapsedSeconds, 1),
+            durationSeconds = snap.DurationSeconds
+        });
+        _ = _ams.SeekToAsync(seconds);
+    }
+
+    private NowPlayingView BuildNowPlayingView()
+    {
+        AmsSnapshot snap = _ams.Snapshot();
+        if (!snap.Connected)
+        {
+            _npTrackKey = null;
+            return null;
+        }
+        var track = new ArtworkTrack(snap.Title, snap.Artist, snap.Album, snap.DurationSeconds);
+        if (!string.Equals(track.TrackKey, _npTrackKey, StringComparison.Ordinal))
+        {
+            _npTrackKey = track.TrackKey;
+            _npTrackSinceUtc = DateTime.UtcNow;
+            // A new album must not keep showing the previous cover.
+            if (!string.Equals(track.AlbumKey, _artworkAlbumKey, StringComparison.Ordinal))
+            {
+                _artworkDataUri = null;
+                _artworkAlbumKey = null;
+            }
+        }
+        MaybeStartArtworkLookup(track);
+        bool Supports(int id) => snap.SupportedCommands.Count == 0 || snap.SupportedCommands.Contains(id);
+        return new NowPlayingView
+        {
+            Title = snap.Title,
+            Artist = snap.Artist,
+            Album = snap.Album,
+            ArtworkDataUri = _settings.OnlineArtwork &&
+                             string.Equals(track.AlbumKey, _artworkAlbumKey, StringComparison.Ordinal)
+                ? _artworkDataUri
+                : null,
+            ElapsedSeconds = snap.ElapsedSeconds,
+            DurationSeconds = snap.DurationSeconds,
+            IsPlaying = snap.IsPlaying,
+            CanPrevious = Supports(AmsClient.CommandPreviousTrack),
+            CanNext = Supports(AmsClient.CommandNextTrack),
+            CanPlayPause = Supports(AmsClient.CommandTogglePlayPause),
+            // The supported set arrives only by notification (the
+            // RemoteCommand characteristic is write+notify), so an empty
+            // set means "not told yet", not "unsupported": allow the
+            // first drag as a probe, and let AmsClient disable dragging
+            // for a player that proves it ignores skip commands.
+            CanSeek = snap.DurationSeconds > 0 && !snap.SeekUnsupported &&
+                      (Supports(AmsClient.CommandSkipForward) ||
+                       Supports(AmsClient.CommandSkipBackward)),
+        };
+    }
+
+    // Starts one artwork lookup for the current track when every gate
+    // passes: setting on, artist+album+title+duration present, and the
+    // track identity stable for over a second (NetEase lyric rotation
+    // keeps changing the title, so it never gets this far; empty artist
+    // or zero duration are rejected by IsComplete). Misses retry after
+    // 15 minutes at most. The placeholder stays until a confident match.
+    private void MaybeStartArtworkLookup(ArtworkTrack track)
+    {
+        if (!_settings.OnlineArtwork) return;
+        if (!ArtworkMatcher.IsComplete(track)) return;
+        string albumKey = track.AlbumKey;
+        if (string.Equals(albumKey, _artworkAlbumKey, StringComparison.Ordinal) && _artworkDataUri != null) return;
+        if (string.Equals(albumKey, _artworkInFlightAlbumKey, StringComparison.Ordinal)) return;
+        if (string.Equals(albumKey, _artworkAttemptedAlbumKey, StringComparison.Ordinal) &&
+            DateTime.UtcNow - _artworkAttemptedUtc < TimeSpan.FromMinutes(15)) return;
+        if (DateTime.UtcNow - _npTrackSinceUtc < TimeSpan.FromMilliseconds(1200)) return;
+
+        _artworkInFlightAlbumKey = albumKey;
+        _artworkAttemptedAlbumKey = albumKey;
+        _artworkAttemptedUtc = DateTime.UtcNow;
+        _ = Task.Run(async () =>
+        {
+            string dataUri = null;
+            try
+            {
+                dataUri = await _artwork.GetDataUriAsync(track).ConfigureAwait(false);
+            }
+            catch
+            {
+                // ArtworkLookup already swallows network errors; never
+                // let a cover lookup disturb playback or the UI.
+            }
+            try
+            {
+                if (IsDisposed || _closing) return;
+                BeginInvoke((Action)(() =>
+                {
+                    if (string.Equals(_artworkInFlightAlbumKey, albumKey, StringComparison.Ordinal))
+                        _artworkInFlightAlbumKey = null;
+                    if (dataUri != null && _settings.OnlineArtwork)
+                    {
+                        _artworkAlbumKey = albumKey;
+                        _artworkDataUri = dataUri;
+                    }
+                    UpdateUi();
+                }));
+            }
+            catch
+            {
+                // Window closing while the lookup finished.
+            }
+        });
+    }
+
+    private void ShowFooterFeedback(string title, string detail)
+    {
+        _footerFeedback = new FooterFeedbackView
+        {
+            Visible = true,
+            Title = title ?? "",
+            Detail = detail ?? "",
+        };
+        UpdateUi();
+    }
+
+    private void ClearFooterFeedback()
+    {
+        if (!_footerFeedback.Visible) return;
+        _footerFeedback = new FooterFeedbackView { Visible = false, Title = "", Detail = "" };
+        UpdateUi();
     }
 
     private void SaveSettings()
     {
-        _settings.Save(AppPaths.SettingsFile);
-    }
-
-    // ------------------------------------------------------------------ periodic UI refresh
-
-    private void UpdateUi()
-    {
-        if (IsDisposed) return;
-
-        var snap = _engine.Snapshot();
-        bool enabled = snap.Enabled;
-        var selected = GetSelectedDevice();
-
-        if (!_loadingDevices)
+        try
         {
-            _refreshButton.Enabled = !enabled;
-            _deviceCombo.Enabled = !enabled;
+            _settings.Save(AppPaths.SettingsFile);
         }
-
-        // Start/stop button: one clear primary action.
-        if (snap.StopRequested)
+        catch (Exception ex)
         {
-            SetButtonColors(_startButton, UiTheme.DisabledBack, UiTheme.DisabledBack, UiTheme.DisabledBack);
-            _startButton.ForeColor = TextDark;
-            _startButton.Text = "正在停止…";
-            _startButton.Enabled = false;
+            _log.Error("ui-settings", "Could not save settings", new { ex.Message });
+            ShowFooterFeedback("无法保存设置", "请检查数据目录是否可写。本次修改只在当前运行期间有效。");
         }
-        else if (enabled)
-        {
-            SetButtonColors(_startButton, Danger, DangerHover, UiTheme.DangerDown);
-            _startButton.ForeColor = Color.White;
-            _startButton.Text = "停止接收";
-            _startButton.Enabled = true;
-        }
-        else
-        {
-            SetButtonColors(_startButton, Accent, AccentHover, AccentDown);
-            _startButton.ForeColor = UiTheme.OnAccent;
-            _startButton.Text = "启用并接收";
-            _startButton.Enabled = !_loadingDevices && selected != null;
-        }
-
-        // Layer 1: bonding.
-        string pairing = selected != null
-            ? $"{selected.Name}（已绑定 · {FormatMac(selected.Address)}）"
-            : string.IsNullOrEmpty(snap.DeviceName)
-                ? "未发现已绑定的 iPhone"
-                : $"{snap.DeviceName}（已绑定）";
-        SetText(_pairingValue, pairing);
-        _pairingValue.ForeColor = selected != null || !string.IsNullOrEmpty(snap.DeviceName) ? TextDark : TextMuted;
-
-        // Layer 2: StartAsync (sink enabled).
-        SetText(_sinkValue, snap.SinkEnabled ? "已启用（StartAsync 成功）" : enabled ? "正在启用或等待重试…" : "未启用");
-        _sinkValue.ForeColor = snap.SinkEnabled ? Accent : enabled ? TextMuted : TextDark;
-
-        // Layer 3: OpenAsync / Opened.
-        string connection = snap.Opened
-            ? "已打开（Opened）"
-            : snap.OpenAttempting
-                ? "正在打开（OpenAsync…）"
-                : enabled ? "未打开（等待连接）" : "未打开";
-        SetText(_connectionValue, connection);
-        _connectionValue.ForeColor = snap.Opened ? Accent : enabled ? TextMuted : TextDark;
-
-        // Layer 4: actual audio.
-        string streaming = snap.Streaming
-            ? "正在接收手机音频"
-            : snap.CaptureActive
-                ? "等待手机播放音频"
-                : snap.CaptureAttempting
-                    ? "正在启动音频采集（请播放手机音频）"
-                    : snap.Opened ? "正在定位音频采集端点…" : "无音频流";
-        SetText(_streamingValue, streaming);
-        _streamingValue.ForeColor = snap.Streaming ? Accent : enabled ? TextMuted : TextDark;
-
-        // Output endpoint and warnings. While enabled but before the bridge starts,
-        // this is the Windows default that will be used, not an endpoint that already receives audio.
-        string outputText;
-        string warning = null;
-        bool hasBridge = snap.OutputIsBridge;
-        if (snap.Output != null)
-        {
-            outputText = enabled && !hasBridge
-                ? $"尚未桥接；系统默认：{snap.Output.DisplayName} · {snap.Output.FormFactorLabel}"
-                : $"{snap.Output.DisplayName} · {snap.Output.FormFactorLabel}";
-            warning = snap.Output.WarningText;
-        }
-        else
-        {
-            outputText = enabled ? "无可用输出（等待系统默认媒体输出设备）" : "无默认媒体输出设备";
-            warning = enabled
-                ? "没有可用的默认媒体输出设备。请连接耳机，并在 Windows 声音设置中把耳机设为默认输出。"
-                : "当前没有默认媒体输出设备。";
-        }
-        _outputCaption.Text = hasBridge ? "实际输出端点（桥接）" : "实际输出端点";
-        _outputValue.Name = hasBridge ? "outputValue" : "outputValue";
-        SetText(_outputValue, outputText);
-        _outputValue.ForeColor = hasBridge ? TextDark : enabled ? TextMuted : TextDark;
-
-        _captureValue.Text = !string.IsNullOrEmpty(snap.CaptureName)
-            ? snap.CaptureName
-            : snap.CaptureAttempting ? "正在打开隐藏采集端点…" : enabled && snap.Opened ? "查找中…" : "—";
-        _captureValue.ForeColor = TextDark;
-
-        string error = !string.IsNullOrEmpty(snap.LastError) ? snap.LastError : _scanMessage;
-        if (!string.IsNullOrEmpty(error))
-        {
-            SetText(_errorLabel, error);
-            _errorLabel.Visible = true;
-        }
-        else
-        {
-            SetText(_errorLabel, "");
-            _errorLabel.Visible = false;
-        }
-
-        if (!string.IsNullOrEmpty(warning))
-        {
-            SetText(_warningLabel, warning);
-            _warningPanel.Visible = true;
-        }
-        else
-        {
-            _warningPanel.Visible = false;
-        }
-
-        // Level meter, stats, and recent events.
-        float level = Math.Clamp(snap.Level, 0f, 1f);
-        _levelMeter.Value = (float)Math.Sqrt(level);
-        SetText(_levelText, level > 0.00001f ? $"{20.0 * Math.Log10(level):0.0} dBFS" : "无信号");
-        SetText(_statsLabel, $"缓冲 {snap.BufferMs:0} ms · 已接收 {snap.Bytes / 1_000_000.0:0.0} MB" +
-                            (string.IsNullOrEmpty(snap.CaptureName) ? "" : $" · {snap.CaptureName}"));
-
-        _tickCount++;
-        if ((_tickCount & 3) == 0) UpdateRecentLog();
-
-        // Tray state.
-        string trayText = snap.Enabled
-            ? snap.Streaming ? "PhoneAudio — 正在接收手机音频" : "PhoneAudio — 已启用，等待播放"
-            : "PhoneAudio — 未启用";
-        try { _trayIcon.Text = trayText; } catch { }
-        _trayToggleItem.Text = snap.Enabled ? "停止接收" : "启用并接收";
-        _trayToggleItem.Enabled = snap.Enabled || (selected != null && !snap.StopRequested);
-    }
-
-    private void UpdateRecentLog()
-    {
-        var entries = _log.Recent(9);
-        var sb = new StringBuilder();
-        foreach (var entry in entries)
-        {
-            sb.Append(entry.Time.ToString("HH:mm:ss")).Append(' ').Append(entry.Message);
-            if (entry.Level == "warn" || entry.Level == "error")
-            {
-                sb.Insert(sb.Length - entry.Message.Length, $"[{entry.Level}] ");
-            }
-            sb.AppendLine();
-        }
-        var text = sb.ToString();
-        if (!string.Equals(text, _lastLogText, StringComparison.Ordinal))
-        {
-            _lastLogText = text;
-            _logBox.Text = text;
-            _logBox.SelectionStart = _logBox.TextLength;
-            _logBox.ScrollToCaret();
-        }
-    }
-
-    private static void SetText(Label label, string text)
-    {
-        if (!string.Equals(label.Text, text, StringComparison.Ordinal)) label.Text = text;
-    }
-
-    private static void SetButtonColors(Button button, Color back, Color hover, Color down)
-    {
-        button.BackColor = back;
-        button.FlatAppearance.BorderColor = back;
-        button.FlatAppearance.MouseOverBackColor = hover;
-        button.FlatAppearance.MouseDownBackColor = down;
-    }
-
-    private static string FormatMac(string address)
-    {
-        if (string.IsNullOrEmpty(address) || address.Length != 12) return address ?? "";
-        var sb = new StringBuilder(17);
-        for (int i = 0; i < 12; i += 2)
-        {
-            if (i > 0) sb.Append(':');
-            sb.Append(address, i, 2);
-        }
-        return sb.ToString();
-    }
-
-    // ------------------------------------------------------------------ window, tray, external actions
-
-    private void HideToTray()
-    {
-        if (!_trayHintShown)
-        {
-            _trayHintShown = true;
-            try { _trayIcon.ShowBalloonTip(2500, "PhoneAudio 仍在后台运行", "接收会继续进行。双击托盘图标可重新打开窗口，右键可选择退出。", ToolTipIcon.Info); } catch { }
-        }
-        ShowInTaskbar = false;
-        Hide();
-        _log.Info("ui-hide-to-tray", "Main window hidden to tray");
-    }
-
-    private void ShowFromTray()
-    {
-        ShowInTaskbar = true;
-        Show();
-        WindowState = FormWindowState.Normal;
-        Activate();
-        BringToFront();
-        _log.Info("ui-show-window", "Main window restored from tray");
-    }
-
-    private void ExitApplication()
-    {
-        _reallyExit = true;
-        try { _trayIcon.Visible = false; } catch { }
-        Close();
-    }
-
-    private void OnFormClosing(object sender, FormClosingEventArgs e)
-    {
-        if (e.CloseReason == CloseReason.UserClosing && !_reallyExit)
-        {
-            e.Cancel = true;
-            HideToTray();
-            return;
-        }
-        _log.Info("ui-exit", "Application is exiting", new { reason = e.CloseReason.ToString() });
-        _engine.Dispose();
     }
 
     private void OpenLogDirectory()
     {
         try
         {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{AppPaths.LogDir}\"") { UseShellExecute = true });
-            _log.Info("ui-open-logs", "Opened log directory", new { directory = AppPaths.LogDir });
+            string dir = AppPaths.LogDir;
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = true });
+            _detailFeedback = new DetailFeedbackView { Visible = false, Text = "" };
+            _log.Info("ui-logs", "Opened log directory", new { dir });
+            UpdateUi();
         }
         catch (Exception ex)
         {
-            _log.Error("ui-open-logs-failed", "Could not open log directory", new { error = ex.Message });
-            MessageBox.Show(this, "无法打开日志目录：\n" + AppPaths.LogDir + "\n\n" + ex.Message, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _log.Error("ui-logs", "Could not open log directory", new { ex.Message });
+            _detailFeedback = new DetailFeedbackView { Visible = true, Text = "未能打开日志目录。日志文件位于：" + _log.FilePath };
+            UpdateUi();
         }
     }
 
@@ -1001,110 +1478,354 @@ public sealed class MainForm : Form
         try
         {
             Process.Start(new ProcessStartInfo("ms-settings:sound") { UseShellExecute = true });
-            _log.Info("ui-open-sound-settings", "Opened Windows sound settings");
+            _log.Info("ui-sound", "Opened Windows sound settings");
         }
         catch (Exception ex)
         {
-            _log.Error("ui-open-sound-settings-failed", "Could not open Windows sound settings", new { error = ex.Message });
-            MessageBox.Show(this, "无法打开 Windows 声音设置：\n" + ex.Message, "PhoneAudio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _log.Error("ui-sound", "Could not open Windows sound settings", new { ex.Message });
+            ShowFooterFeedback("未能打开 Windows 声音设置", "请按 Win+I 打开“设置 > 系统 > 声音”，选择一个播放设备。");
         }
     }
 
-    private sealed class DeviceItem
+    private void OpenBluetoothSettings()
     {
-        public PhoneDevice Device { get; }
-        public DeviceItem(PhoneDevice device) { Device = device; }
-        public override string ToString()
+        try
         {
-            return Device.BluetoothConnected ? $"{Device.DisplayName} · 蓝牙已连接" : Device.DisplayName;
+            Process.Start(new ProcessStartInfo("ms-settings:bluetooth") { UseShellExecute = true });
+        }
+        catch
+        {
         }
     }
-}
 
-internal sealed class CardPanel : Panel
-{
-    public CardPanel()
+    // =====================================================================
+    //  Tray
+    // =====================================================================
+
+    private void BuildTray()
     {
-        BackColor = UiTheme.CardBack;
-        DoubleBuffered = true;
-        ResizeRedraw = true;
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        using var pen = new Pen(UiTheme.Border, 1);
-        e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-    }
-}
-
-internal sealed class LevelMeter : Control
-{
-    private float _value;
-    private static readonly Color Accent = UiTheme.Accent;
-    private static readonly Color Track = UiTheme.Track;
-
-    public float Value
-    {
-        get => _value;
-        set
+        HostPalette palette = HostTheme.GetPalette(_themeResolved);
+        _trayRenderer = new TrayMenuRenderer(palette);
+        _trayMenu = new ContextMenuStrip
         {
-            value = Math.Clamp(value, 0f, 1f);
-            if (Math.Abs(value - _value) > 0.005f)
+            Renderer = _trayRenderer,
+            ShowImageMargin = false,
+            ShowCheckMargin = false,
+            BackColor = palette.TrayBack,
+            ForeColor = palette.TrayText,
+            Padding = new Padding(4),
+        };
+        _trayMenu.Opening += (_, _) => UpdateUi();
+
+        _trayStatusItem = new ToolStripMenuItem("● PhoneAudio")
+        {
+            Enabled = false,
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+        };
+        _trayToggleItem = new ToolStripMenuItem("启用并接收");
+        _trayToggleItem.Click += (_, _) => { UpdateUi(); OnStartButtonClick(); };
+        _trayShowItem = new ToolStripMenuItem("显示主窗口");
+        _trayShowItem.Click += (_, _) => ShowFromTray();
+        _trayOpenLogItem = new ToolStripMenuItem("打开日志");
+        _trayOpenLogItem.Click += (_, _) => OpenLogDirectory();
+        _trayExitItem = new ToolStripMenuItem("退出 PhoneAudio");
+        _trayExitItem.Click += (_, _) => ExitApplication();
+
+        _trayMenu.Items.Add(_trayStatusItem);
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add(_trayToggleItem);
+        _trayMenu.Items.Add(_trayShowItem);
+        _trayMenu.Items.Add(_trayOpenLogItem);
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add(_trayExitItem);
+
+        _trayIcon = new NotifyIcon
+        {
+            Icon = UiIcons.Tray(false),
+            Text = "PhoneAudio",
+            Visible = true,
+            ContextMenuStrip = _trayMenu,
+        };
+        _trayIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) ShowFromTray();
+        };
+    }
+
+    private void UpdateTray(ReceiverStatus model)
+    {
+        bool attention = model.NeedsAttention;
+        string tooltip = string.IsNullOrWhiteSpace(model.TrayText) ? "PhoneAudio" : model.TrayText;
+        if (!string.Equals(_trayIcon.Text, tooltip, StringComparison.Ordinal))
+        {
+            try { _trayIcon.Text = tooltip; } catch { }
+        }
+        if (_lastTrayAttention != attention)
+        {
+            try { _trayIcon.Icon = UiIcons.Tray(attention); } catch { }
+        }
+        _lastTrayAttention = attention;
+
+        bool trayActionEnabled = model.ButtonEnabled && !model.ButtonBusy;
+        string trayStatus = model.TrayStatus;
+        _trayStatusItem.Text = "● " + trayStatus;
+        _trayStatusItem.AccessibleName = "当前状态：" + trayStatus;
+        _trayStatusItem.Enabled = false;
+        // Same text/enabled rules as the window's primary button; the busy "正在停止…"
+        // state is never clickable from the tray.
+        _trayToggleItem.Text = model.ButtonText;
+        _trayToggleItem.Enabled = trayActionEnabled;
+        LogTrayState(model, attention, tooltip, trayStatus, trayActionEnabled);
+    }
+
+    private void LogTrayState(ReceiverStatus model, bool attention, string tooltip, string status, bool actionEnabled)
+    {
+        string signature = (attention ? "attention" : "base") + "|" + tooltip + "|" + status + "|" + model.ButtonText + "|" + actionEnabled;
+        if (string.Equals(signature, _trayStateSignature, StringComparison.Ordinal)) return;
+        _trayStateSignature = signature;
+        _log.Info("ui-tray", "Tray state updated", new
+        {
+            icon = attention ? "attention" : "base",
+            tooltip,
+            status,
+            action = model.ButtonText,
+            actionEnabled,
+        });
+    }
+
+    private void HideToTray()
+    {
+        if (_closing || IsDisposed) return;
+        if (!_trayHintShown)
+        {
+            _trayHintShown = true;
+            try
             {
-                _value = value;
-                Invalidate();
+                _trayIcon.ShowBalloonTip(3000, "PhoneAudio", "已隐藏到托盘，接收继续。右键托盘图标可退出。", ToolTipIcon.Info);
+            }
+            catch
+            {
             }
         }
+        Hide();
+        _log.Info("ui-tray", "Window hidden to tray");
     }
 
-    public LevelMeter()
+    private void ShowFromTray()
     {
-        DoubleBuffered = true;
-        BackColor = UiTheme.CardBack;
-        Height = 12;
+        if (_closing || IsDisposed) return;
+        if (!Visible) Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+        BringToFront();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    private void ExitApplication()
     {
-        base.OnPaint(e);
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        var track = new Rectangle(0, 0, Width - 1, Height - 1);
-        using (var path = RoundedRect(track, Height / 2))
-        using (var brush = new SolidBrush(Track))
+        _reallyExit = true;
+        Close();
+    }
+
+    // =====================================================================
+    //  Closing / shutdown
+    // =====================================================================
+
+    private void OnFormClosing(object sender, FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing && !_reallyExit && _trayIcon != null && _trayIcon.Visible)
         {
-            g.FillPath(brush, path);
+            e.Cancel = true;
+            _log.Info("ui-tray", "Window closed by user; hiding to tray");
+            HideToTray();
+            return;
         }
-        int fillWidth = (int)Math.Round(track.Width * _value);
-        if (fillWidth > 0)
+        if (_closing) return;
+        _closing = true;
+        try { _timer.Stop(); } catch { }
+        try { _shellTimeoutTimer.Stop(); } catch { }
+        try
         {
-            var fill = new Rectangle(0, 0, Math.Min(track.Width, Math.Max(fillWidth, Height - 1)), Height - 1);
-            using var path = RoundedRect(fill, Height / 2);
-            using var brush = new SolidBrush(Accent);
-            g.FillPath(brush, path);
+            EngineSnapshot snap = _engine.Snapshot();
+            if (snap.Enabled)
+            {
+                _log.Info("app", "Stopping receiver during shutdown");
+                _engine.Disable();
+                Stopwatch sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 5000)
+                {
+                    Application.DoEvents();
+                    snap = _engine.Snapshot();
+                    if (!snap.Enabled) break;
+                    Thread.Sleep(50);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error("app", "Shutdown failed", new { ex.Message });
+        }
+        _log.Info("app", "Application exited", new { exe = Application.ExecutablePath, version = Application.ProductVersion });
+    }
+
+    private void OnFormClosed(object sender, FormClosedEventArgs e)
+    {
+        try { _timer.Stop(); } catch { }
+        try { _timer.Dispose(); } catch { }
+        try { _shellTimeoutTimer.Stop(); } catch { }
+        try { _shellTimeoutTimer.Dispose(); } catch { }
+        try
+        {
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+            }
+        }
+        catch
+        {
+        }
+        try { _trayMenu?.Dispose(); } catch { }
+        try { _trayStatusItem?.Font?.Dispose(); } catch { }
+        try { _ams?.Dispose(); } catch { }
+        try { _fallbackFont.Dispose(); } catch { }
+    }
+
+    // =====================================================================
+    //  JSON helpers
+    // =====================================================================
+
+    private static string GetString(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement value)) return null;
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.String:
+                return value.GetString();
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                return null;
+            default:
+                return value.ToString();
         }
     }
 
-    private static GraphicsPath RoundedRect(Rectangle r, int radius)
+    private static bool GetBool(JsonElement obj, string name)
     {
-        var path = new GraphicsPath();
-        if (r.Width <= 0 || r.Height <= 0)
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement value)) return false;
+        switch (value.ValueKind)
         {
-            path.AddRectangle(r);
-            return path;
+            case JsonValueKind.True:
+                return true;
+            case JsonValueKind.False:
+                return false;
+            case JsonValueKind.String:
+                return bool.TryParse(value.GetString(), out bool parsed) && parsed;
+            case JsonValueKind.Number:
+                return value.TryGetInt32(out int number) && number != 0;
+            default:
+                return false;
         }
-        int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
-        if (d <= 0)
+    }
+
+    private static double GetDouble(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement value)) return 0;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out double number)) return number;
+        if (value.ValueKind == JsonValueKind.String
+            && double.TryParse(value.GetString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out number))
         {
-            path.AddRectangle(r);
-            return path;
+            return number;
         }
-        path.AddArc(r.X, r.Y, d, d, 180, 90);
-        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
+        return 0;
+    }
+
+    private static long GetLong(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement value)) return 0;
+        if (value.ValueKind == JsonValueKind.Number)
+        {
+            if (value.TryGetInt64(out long number)) return number;
+            if (value.TryGetDouble(out double d)) return (long)d;
+        }
+        if (value.ValueKind == JsonValueKind.String
+            && long.TryParse(value.GetString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long parsed))
+        {
+            return parsed;
+        }
+        return 0;
+    }
+
+    // =====================================================================
+    //  Theme-aware tray menu renderer
+    // =====================================================================
+
+    private sealed class TrayMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public HostPalette Palette { get; set; }
+
+        public TrayMenuRenderer(HostPalette palette) : base(new TrayColorTable(palette))
+        {
+            Palette = palette;
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using var brush = new SolidBrush(Palette.TrayBack);
+            e.Graphics.FillRectangle(brush, e.AffectedBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using var pen = new Pen(Palette.TrayBorder);
+            Rectangle r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+            e.Graphics.DrawRectangle(pen, r);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected || !e.Item.Enabled) return;
+            Rectangle r = new Rectangle(2, 0, Math.Max(0, e.Item.Width - 4), e.Item.Height);
+            using var brush = new SolidBrush(Palette.TrayHover);
+            e.Graphics.FillRectangle(brush, r);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            using var pen = new Pen(Palette.TraySeparator);
+            int y = e.Item.Height / 2;
+            e.Graphics.DrawLine(pen, 8, y, Math.Max(8, e.Item.Width - 8), y);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? Palette.TrayText : Palette.TrayDisabled;
+            base.OnRenderItemText(e);
+        }
+    }
+
+    private sealed class TrayColorTable : ProfessionalColorTable
+    {
+        private readonly HostPalette _palette;
+
+        public TrayColorTable(HostPalette palette)
+        {
+            _palette = palette;
+            UseSystemColors = false;
+        }
+
+        public override Color ToolStripDropDownBackground => _palette.TrayBack;
+        public override Color MenuBorder => _palette.TrayBorder;
+        public override Color MenuItemBorder => _palette.TrayHover;
+        public override Color MenuItemSelected => _palette.TrayHover;
+        public override Color MenuItemSelectedGradientBegin => _palette.TrayHover;
+        public override Color MenuItemSelectedGradientEnd => _palette.TrayHover;
+        public override Color MenuItemPressedGradientBegin => _palette.TrayHover;
+        public override Color MenuItemPressedGradientEnd => _palette.TrayHover;
+        public override Color ImageMarginGradientBegin => _palette.TrayBack;
+        public override Color ImageMarginGradientMiddle => _palette.TrayBack;
+        public override Color ImageMarginGradientEnd => _palette.TrayBack;
+        public override Color SeparatorDark => _palette.TraySeparator;
+        public override Color SeparatorLight => _palette.TraySeparator;
     }
 }

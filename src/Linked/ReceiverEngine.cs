@@ -15,8 +15,7 @@ public sealed record EngineSnapshot(
     string DeviceName,
     string DeviceId,
     bool AutoReconnect,
-    string StatusText,
-    string LastError,
+    ReceiverFailure Failure,
     AudioEndpointInfo Output,
     bool OutputIsBridge,
     string CaptureName,
@@ -48,6 +47,7 @@ public sealed class ReceiverEngine : IDisposable
     private BridgeSession _bridge;
     private AudioEndpointInfo _defaultOutput;
     private volatile bool _autoReconnect;
+    private volatile int _bufferTargetMs;
 
     private bool _enabled;
     private bool _stopRequested;
@@ -57,19 +57,33 @@ public sealed class ReceiverEngine : IDisposable
     private bool _captureActive;
     private bool _captureAttempting;
     private bool _streaming;
-    private string _lastError;
+    private ReceiverFailure _failure;
     private string _captureName;
     private DateTimeOffset? _openedAt;
     private int _reconnectAttempts;
 
-    public ReceiverEngine(AppLog log, bool autoReconnect)
+    public ReceiverEngine(AppLog log, bool autoReconnect, int bufferTargetMs)
     {
         _log = log;
         _autoReconnect = autoReconnect;
+        _bufferTargetMs = AudioProfile.NormalizeBuffer(bufferTargetMs);
         _monitorTask = Task.Run(() => MonitorOutputsAsync(_lifeCts.Token));
     }
 
     public void UpdateAutoReconnect(bool value) => _autoReconnect = value;
+
+    public void UpdateBufferTarget(int bufferTargetMs)
+    {
+        int normalized = AudioProfile.NormalizeBuffer(bufferTargetMs);
+        BridgeSession bridge;
+        lock (_gate)
+        {
+            _bufferTargetMs = normalized;
+            bridge = _bridge;
+        }
+        bridge?.UpdatePrefillTarget(normalized);
+        _log.Info("engine-buffer", "Receiver prefill target updated", new { targetMs = normalized, bridgeRunning = bridge != null });
+    }
 
     public void Enable(PhoneDevice device)
     {
@@ -86,7 +100,7 @@ public sealed class ReceiverEngine : IDisposable
             _captureActive = false;
             _captureAttempting = false;
             _streaming = false;
-            _lastError = null;
+            _failure = null;
             _captureName = null;
             _openedAt = null;
             _reconnectAttempts = 0;
@@ -98,7 +112,8 @@ public sealed class ReceiverEngine : IDisposable
                 device = device.Name,
                 address = device.Address,
                 a2dpDeviceId = device.A2dpDeviceId,
-                autoReconnect = _autoReconnect
+                autoReconnect = _autoReconnect,
+                prefillTargetMs = _bufferTargetMs
             });
             _runTask = Task.Run(() => RunAsync(device, runCts));
         }
@@ -123,15 +138,6 @@ public sealed class ReceiverEngine : IDisposable
         {
             var bridge = _bridge;
             var output = bridge != null ? bridge.OutputInfo : _defaultOutput;
-            string status;
-            if (_stopRequested) status = "正在停止…";
-            else if (!_enabled) status = "未启用";
-            else if (!_sinkEnabled) status = "正在启用接收服务…";
-            else if (!_opened) status = _openAttempting ? "正在打开连接…" : "等待连接打开…";
-            else if (_streaming) status = "正在接收并播放手机音频";
-            else if (_captureActive) status = "已连接；等待手机播放音频";
-            else if (_captureAttempting) status = "已连接；正在启动音频采集（请播放手机音频）";
-            else status = "已连接；正在定位音频采集端点…";
 
             return new EngineSnapshot(
                 Enabled: _enabled,
@@ -145,8 +151,7 @@ public sealed class ReceiverEngine : IDisposable
                 DeviceName: _device?.Name ?? "",
                 DeviceId: _device?.A2dpDeviceId ?? "",
                 AutoReconnect: _autoReconnect,
-                StatusText: status,
-                LastError: _lastError,
+                Failure: _failure,
                 Output: output,
                 OutputIsBridge: bridge != null,
                 CaptureName: _captureName ?? "",
@@ -183,7 +188,7 @@ public sealed class ReceiverEngine : IDisposable
 
                     if (conn == null)
                     {
-                        SetLastError("无法创建 A2DP 接收连接（设备接口可能已不存在）。");
+                        SetFailure(new ReceiverFailure(ReceiverFailureKind.ConnectionCreateFailed, null));
                         if (!_autoReconnect)
                         {
                             stopReason = "create-failed";
@@ -210,7 +215,7 @@ public sealed class ReceiverEngine : IDisposable
                         catch (Exception ex)
                         {
                             lock (_gate) { _sinkEnabled = false; }
-                            SetLastError("启用接收服务失败：" + ex.Message);
+                            SetFailure(new ReceiverFailure(ReceiverFailureKind.SinkEnableFailed, ex.Message));
                             _log.Error("sink-enable-failed", "StartAsync failed", new { error = ex.Message, errorType = ex.GetType().Name });
                             if (!_autoReconnect)
                             {
@@ -239,7 +244,7 @@ public sealed class ReceiverEngine : IDisposable
                         }
                         catch (Exception ex)
                         {
-                            SetLastError("读取连接状态失败：" + ex.Message);
+                            SetFailure(new ReceiverFailure(ReceiverFailureKind.StateReadFailed, ex.Message));
                             _log.Error("state-read-failed", "Could not read AudioPlaybackConnection.State", new { error = ex.Message });
                             recreate = true;
                             break;
@@ -262,7 +267,7 @@ public sealed class ReceiverEngine : IDisposable
                         {
                             if (!_autoReconnect)
                             {
-                                SetLastError("连接已断开（自动重连已关闭）。请重新点击“启用并接收”。");
+                                SetFailure(new ReceiverFailure(ReceiverFailureKind.Disconnected, null));
                                 stopReason = "disconnected";
                                 shouldStop = true;
                                 break;
@@ -347,13 +352,13 @@ public sealed class ReceiverEngine : IDisposable
         catch (Exception ex)
         {
             stopReason = "error";
-            SetLastError("内部错误：" + ex.Message);
+            SetFailure(new ReceiverFailure(ReceiverFailureKind.InternalError, ex.Message));
             _log.Error("engine-crashed", "Unhandled error in receiver loop", new { error = ex.ToString() });
         }
         finally
         {
             try { await StopSupervisorAsync(); } catch { }
-            string lastError;
+            ReceiverFailure failure;
             lock (_gate)
             {
                 _enabled = false;
@@ -369,9 +374,9 @@ public sealed class ReceiverEngine : IDisposable
                 _openedAt = null;
                 _runTask = null;
                 _runCts = null;
-                lastError = _lastError;
+                failure = _failure;
             }
-            _log.Info("engine-stopped", "Receiver stopped", new { reason = stopReason, lastError });
+            _log.Info("engine-stopped", "Receiver stopped", new { reason = stopReason, failure = failure?.Kind.ToString(), failureDetail = failure?.Detail });
             try { runCts.Dispose(); } catch { }
         }
     }
@@ -387,7 +392,7 @@ public sealed class ReceiverEngine : IDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 _log.Warn("open-timeout", "OpenAsync did not finish within 30 seconds", new { elapsedMs = sw.ElapsedMilliseconds });
-                SetLastError("打开连接超时（30 秒）。");
+                SetFailure(new ReceiverFailure(ReceiverFailureKind.OpenTimeout, null));
                 return OpenOutcome.TimedOut;
             }
 
@@ -402,11 +407,11 @@ public sealed class ReceiverEngine : IDisposable
 
             if (result.Status == AudioPlaybackConnectionOpenResultStatus.Success)
             {
-                SetLastError(null);
+                SetFailure(null);
                 return OpenOutcome.Success;
             }
 
-            SetLastError($"打开连接失败：{result.Status}。");
+            SetFailure(new ReceiverFailure(ReceiverFailureKind.OpenFailedStatus, result.Status.ToString()));
             return OpenOutcome.Failed;
         }
         catch (OperationCanceledException)
@@ -416,7 +421,7 @@ public sealed class ReceiverEngine : IDisposable
         catch (Exception ex)
         {
             _log.Error("open-failed", "OpenAsync threw an exception", new { error = ex.Message, errorType = ex.GetType().Name, elapsedMs = sw.ElapsedMilliseconds });
-            SetLastError("打开连接失败：" + ex.Message);
+            SetFailure(new ReceiverFailure(ReceiverFailureKind.OpenFailedException, ex.Message));
             return OpenOutcome.Failed;
         }
     }
@@ -427,7 +432,7 @@ public sealed class ReceiverEngine : IDisposable
         {
             _opened = true;
             _openedAt = DateTimeOffset.Now;
-            _lastError = null;
+            _failure = null;
             _reconnectAttempts = 0;
         }
         _log.Info("connection-opened", "AudioPlaybackConnection is Opened", new { state = conn.State.ToString(), openedAt = DateTimeOffset.Now.ToString("O") });
@@ -448,9 +453,9 @@ public sealed class ReceiverEngine : IDisposable
         _log.Warn("connection-closed", "AudioPlaybackConnection is no longer Opened");
     }
 
-    private void SetLastError(string error)
+    private void SetFailure(ReceiverFailure failure)
     {
-        lock (_gate) { _lastError = error; }
+        lock (_gate) { _failure = failure; }
     }
 
     private void OnConnectionStateChanged(AudioPlaybackConnection sender, object args)
@@ -593,7 +598,7 @@ public sealed class ReceiverEngine : IDisposable
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    bridge = new BridgeSession(captureId, _log);
+                    bridge = new BridgeSession(captureId, _log, _bufferTargetMs);
                     lock (_gate)
                     {
                         _bridge = bridge;

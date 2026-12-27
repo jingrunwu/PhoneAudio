@@ -85,7 +85,7 @@ if (-not $streamingNow) {
     Write-Host ''
     Write-Host '请确认：'
     Write-Host '  1. iPhone 已连接电脑蓝牙，并正在播放音乐/视频（不要暂停、不要切歌）。'
-    Write-Host '  2. iPhone 控制中心 -> 音频输出 -> 已选中这台电脑（My-PC）。'
+    Write-Host '  2. iPhone 控制中心 -> 音频输出 -> 已选中这台电脑（YELLOW）。'
     Write-Host '  3. 电脑当前媒体默认输出设备是你要用来听声音的耳机。'
     Write-Host ''
     if (-not $NoPrompt) {
@@ -196,13 +196,19 @@ $recStart = ConvertTo-IsoDto $recSummary.startedAt
 $recEnd = ConvertTo-IsoDto $recSummary.endedAt
 $winStart = $recStart.AddSeconds(-2)
 $winEnd = $recEnd.AddSeconds(2)
-$window = @($all | Where-Object {
+# Re-read the logs now: $all was captured before recording, so using it here would
+# omit every streaming-end/capture-gap/error event that occurred while recording.
+$recorded = @(Read-LogFiles 'linked-*.jsonl')
+$window = @($recorded | Where-Object {
         $_.session -eq $session -and
         (ConvertTo-IsoDto $_.ts) -ge $winStart -and
         (ConvertTo-IsoDto $_.ts) -le $winEnd
     })
-$window | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 10 } |
-    Set-Content -LiteralPath (Join-Path $runDir 'app-log-window.jsonl') -Encoding utf8
+# Always materialize the window file, including the empty case. A pipeline with no
+# input never invokes Set-Content and used to leave the result's file link dangling.
+$windowPath = Join-Path $runDir 'app-log-window.jsonl'
+$windowLines = @($window | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 10 })
+[System.IO.File]::WriteAllLines($windowPath, [string[]]$windowLines, [System.Text.UTF8Encoding]::new($false))
 
 $errors = @($window | Where-Object { $_.level -eq 'error' })
 $failedOpens = @($window | Where-Object { $_.kind -eq 'open-result' -and $_.data -and $_.data.status -and $_.data.status -ne 'Success' })

@@ -14,8 +14,20 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>0.1.0</Version>
     <LangVersion>latest</LangVersion>
+    <ApplicationIcon>Assets\PhoneAudio.ico</ApplicationIcon>
+    <!-- The WebView2 package ships a WPF assembly that drags in an older WindowsBase reference; harmless here. -->
+    <MSBuildWarningsAsMessages>MSB3277</MSBuildWarningsAsMessages>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Assets\PhoneAudio.ico" LogicalName="Linked.Assets.PhoneAudio.ico" />
+    <EmbeddedResource Include="Assets\PhoneAudioAttention.ico" LogicalName="Linked.Assets.PhoneAudioAttention.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3351.48" />
     <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+  <!-- The web shell is copied next to the exe; the host maps it to https://phoneaudio.local/. -->
+  <ItemGroup>
+    <Content Include="Web\**\*" Link="Web\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
